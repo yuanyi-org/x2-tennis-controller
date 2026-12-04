@@ -8,45 +8,8 @@
 #include <Eigen/Geometry>
 
 #include "x2_rl_deploy_controller/anchor_contract.h"
+#include "x2_rl_deploy_controller/motion_reference.h"
 #include "x2_rl_deploy_controller/policy_adapter.h"
-
-/// Immutable motion samples loaded from a VAE bundle. Lookup is deliberately pure: it never
-/// advances a clock; the runtime advances the accepted-step token separately.
-class MotionReference
-{
- public:
-  struct Frame { Eigen::VectorXf q; Eigen::VectorXf dq; Eigen::Quaternionf anchor{Eigen::Quaternionf::Identity()}; };
-  bool Load(const std::string &json_bytes, const std::vector<std::string> &expected_joint_order,
-            std::string *error);
-  /// `entry_frame` selects which reference frame supplies the yaw the alignment targets.  Frame zero
-  /// is right for a motion played from its start; a prepared history that begins at a later frame
-  /// must align on that frame instead, or the injected prefix and the plan share the wrong yaw.
-  bool SetEntryAlignment(const Eigen::Quaternionf &robot_anchor, std::string *error,
-                         int entry_frame = 0);
-  bool FrameAt(int index, Frame *frame, std::string *error) const;
-  bool Current(Frame *frame, std::string *error) const { return FrameAt(current_frame_, frame, error); }
-  void Reset() { current_frame_ = 0; endpoint_emitted_ = false; }
-  void AcceptStep() { if (current_frame_ + 1 < frame_count_) ++current_frame_; else endpoint_emitted_ = true; }
-  int frame_count() const { return frame_count_; }
-  int current_frame() const { return current_frame_; }
-  double fps() const { return fps_; }
-  bool at_endpoint() const { return frame_count_ > 0 && current_frame_ == frame_count_ - 1; }
-  bool endpoint_emitted() const { return endpoint_emitted_; }
-  const Eigen::Quaternionf &yaw_alignment() const { return alignment_; }
-  const std::string &teacher_id() const { return teacher_id_; }
-  void set_teacher_id(const std::string &id) { teacher_id_ = id; }
-
- private:
-  std::vector<Frame> frames_;
-  std::vector<std::string> joint_order_;
-  std::string teacher_id_;
-  int frame_count_{0};
-  int current_frame_{0};
-  double fps_{0.0};
-  Eigen::Quaternionf alignment_{Eigen::Quaternionf::Identity()};
-  bool aligned_{false};
-  bool endpoint_emitted_{false};
-};
 
 struct VaeDeploymentContract
 {

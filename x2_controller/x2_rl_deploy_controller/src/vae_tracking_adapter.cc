@@ -279,43 +279,12 @@ bool ParseVaeDeploymentContract(const std::string &bytes, VaeDeploymentContract 
   }
 }
 
-bool MotionReference::Load(const std::string &bytes, const std::vector<std::string> &expected_joint_order, std::string *error) {
-  YAML::Node root;
-  try { root = YAML::Load(bytes); } catch (const YAML::Exception &exception) { return Fail(error, "cannot parse motion: " + std::string(exception.what())); }
-  if (!StrictMap(root, {"anchor_quat_wxyz", "dq", "format", "fps", "frames", "joint_order", "q", "version"}, "motion", error)) return false;
-  int version = 0, frame_count = 0; double fps = 0.0; std::string format;
-  if (!Integer(root["version"], "motion.version", &version, error) || version != 2 || !Integer(root["frames"], "motion.frames", &frame_count, error) || frame_count <= 0 || !Scalar(root["fps"], "motion.fps", &fps, error) || fps != 50.0 || !String(root["format"], "motion.format", &format, error) || format != "mjlab-vae-motion") return Fail(error, "motion version/FPS/format is unsupported");
-  if (!StringArray(root["joint_order"], "motion.joint_order", expected_joint_order.size(), &joint_order_, error) || !SameOrder(joint_order_, expected_joint_order, "motion.joint_order", error)) return false;
-  if (!root["q"].IsSequence() || root["q"].size() != static_cast<size_t>(frame_count) || !root["dq"].IsSequence() || root["dq"].size() != static_cast<size_t>(frame_count) || !root["anchor_quat_wxyz"].IsSequence() || root["anchor_quat_wxyz"].size() != static_cast<size_t>(frame_count)) return Fail(error, "motion arrays do not match frames");
-  frames_.clear(); frames_.reserve(static_cast<size_t>(frame_count));
-  for (int i = 0; i < frame_count; ++i) {
-    std::vector<float> q, dq; Frame frame;
-    if (!FloatArray(root["q"][i], "motion.q[" + std::to_string(i) + "]", expected_joint_order.size(), &q, error) || !FloatArray(root["dq"][i], "motion.dq[" + std::to_string(i) + "]", expected_joint_order.size(), &dq, error) || !Quaternion(root["anchor_quat_wxyz"][i], "motion.anchor_quat_wxyz[" + std::to_string(i) + "]", &frame.anchor, error)) return false;
-    frame.q = Eigen::Map<const Eigen::VectorXf>(q.data(), static_cast<Eigen::Index>(q.size())); frame.dq = Eigen::Map<const Eigen::VectorXf>(dq.data(), static_cast<Eigen::Index>(dq.size())); frames_.push_back(std::move(frame));
-  }
-  frame_count_ = frame_count; fps_ = fps; Reset(); if (error) error->clear(); return true;
-}
-
 const VaeMemberPayload *VaeBundlePayload::SelectedMember(int member_index) const {
   if (members.empty()) return nullptr;
   const int count = static_cast<int>(members.size());
   int index = member_index % count;
   if (index < 0) index += count;
   return &members[static_cast<size_t>(index)];
-}
-
-bool MotionReference::SetEntryAlignment(const Eigen::Quaternionf &robot_anchor, std::string *error,
-                                       int entry_frame) {
-  if (frames_.empty()) return Fail(error, "motion has no frames");
-  if (entry_frame < 0 || entry_frame >= frame_count_) return Fail(error, "motion entry frame index out of bounds");
-  if (!robot_anchor.coeffs().allFinite() || robot_anchor.norm() < 1e-6F) return Fail(error, "robot anchor quaternion is invalid");
-  alignment_ = YawOnly(robot_anchor.normalized()) * YawOnly(frames_[static_cast<size_t>(entry_frame)].anchor).conjugate(); aligned_ = true; return true;
-}
-
-bool MotionReference::FrameAt(int index, Frame *frame, std::string *error) const {
-  if (!frame) return Fail(error, "motion frame output is null");
-  if (index < 0 || index >= frame_count_) return Fail(error, "motion frame index out of bounds");
-  *frame = frames_[static_cast<size_t>(index)]; if (aligned_) frame->anchor = (alignment_ * frame->anchor).normalized(); return true;
 }
 
 bool VaeTrackingAdapter::Init(const VaeDeploymentContract &contract, MotionReference *motion, std::string *error) {
