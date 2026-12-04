@@ -1,4 +1,4 @@
-# x2-controller
+# x2-tennis-controller
 
 Standalone source repository for the X2 policy controller. It is the C++ / ROS 2
 runtime that reads robot feedback, runs the ONNX policies, and produces per-joint PD
@@ -76,11 +76,11 @@ vendor `aimdk_msgs` package is vendored here, so the two-tree union step that
 
 ```bash
 docker run --rm -it \
-  -v "$PWD:/work/x2-controller:ro" -v "$PWD/.build-ws:/ws" -w /ws \
+  -v "$PWD:/work/x2-tennis-controller:ro" -v "$PWD/.build-ws:/ws" -w /ws \
   -e HOME=/ws -e ONNXRUNTIME_ROOT=/opt/onnxruntime-linux-x64-1.23.2 \
   -e X2_BUILD_WS=/ws/ws \
   x2-humble:latest bash -lc \
-  'source /opt/ros/humble/setup.bash && bash /work/x2-controller/scripts/build_local.sh'
+  'source /opt/ros/humble/setup.bash && bash /work/x2-tennis-controller/scripts/build_local.sh'
 ```
 
 Add `--test` to `build_local.sh` to build and run the 39 ctests.
