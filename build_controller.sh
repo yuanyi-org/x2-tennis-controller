@@ -18,9 +18,9 @@
 #   --jobs N            robot: parallel make jobs inside the emulated build
 #                       (default: min(nproc/2, 16))
 #   --include-policy N  robot: include one named policy in the release — a version-1
-#                       <N>.onnx with its optional .yaml sidecar, or a version-2 VAE
-#                       bundle <N>.yaml plus the five files it names; repeat to include
-#                       several (never discovers all models)
+#                       <N>.onnx with its optional .yaml sidecar; repeat to include
+#                       several (never discovers all models).  A VAE or diffusion
+#                       bundle is refused: those lanes were removed.
 #   --test              compile and run the hardware logic unit tests first
 #                       (host x86-64, no container, no QEMU — seconds)
 #   --clean             robot: delete the cross workspace and rebuild everything.  Needed only when

@@ -217,17 +217,10 @@ the robot.
 - The gates prove the binary, the config, the model contract and the dependency closure.
   They do not prove runtime behaviour on the robot: that is the observe-only stage, then
   the harnessed command stage, both operator-driven.
-- A packaged VAE bundle is proven to *load and parity-check* by the gates; its closed-loop
-  behaviour (transitions, clocks, endpoint hold, latency) is not. That evidence comes from the
-  vendor-simulator rehearsal and the PC2 observe-only step, and PC2 timing specifically requires
-  the PC2 observe-only step.
-- The `--include-policy` closure rules live in `container/package_policy_assets.py` and are
-  regression-tested by `tests/test_package_vae_bundles.py` and
-  `tests/test_package_vae_bundle_mock.sh` (mocked Docker, no container). The D5 diffusion
-  closure rules are regression-tested by `tests/test_package_diffusion_bundles.py` and
-  `tests/test_package_diffusion_bundle_mock.sh` (mocked Docker, no container), which also pin
-  that a legacy PPO selection keeps the unchanged default-config gate. The packaged-bundle C++
-  preflight is `x2_controller/x2_rl_deploy_controller/tests/run_vae_packaged_preflight.sh`.
+- `--include-policy` accepts a version-1 `<N>.onnx` with an optional `.yaml` sidecar. The VAE
+  and diffusion bundle lanes were removed from the controller, so a store entry that resolves to
+  one of them is refused before any file is copied: see `inspect()` in
+  `container/package_policy_assets.py`.
 - Stage/remote-verify are inert by default; this repository never contacts the robot
   unless you explicitly run them with `--execute --dry-run=false` / real host args.
 

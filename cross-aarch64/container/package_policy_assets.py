@@ -563,20 +563,14 @@ def vae_bundle_details(store, name, descriptor_candidate, document):
 def inspect(store, name, hardware):
     if not NAME_RE.fullmatch(name) or name.endswith(".onnx"):
         fail("invalid policy name: %s" % name)
-    diffusion = diffusion_descriptor(store, name)
-    if diffusion is not None:
-        descriptor_path, document = diffusion
-        for candidate in (store / (name + ".onnx"), store / (name + ".yaml")):
-            if candidate.exists():
-                fail("duplicate policy identity: a .onnx or .yaml candidate claims the same name "
-                     "as diffusion bundle '%s'" % name)
-        return diffusion_bundle_details(store, name, descriptor_path, document)
-    vae = vae_descriptor(store, name)
-    if vae is not None:
-        descriptor_path, document = vae
-        if (store / (name + ".onnx")).exists():
-            fail("duplicate policy identity: VAE descriptor and PPO ONNX both claim '%s'" % name)
-        return vae_bundle_details(store, name, descriptor_path, document)
+    # The diffusion and VAE lanes were removed from the controller.  A store entry that still
+    # resolves to one of their bundles is refused here, before any closure is copied, so the
+    # release cannot ship an artifact the deployed binary has no code to load.
+    if diffusion_descriptor(store, name) is not None:
+        fail("policy '%s' is a diffusion bundle: the diffusion lane was removed from the "
+             "controller" % name)
+    if vae_descriptor(store, name) is not None:
+        fail("policy '%s' is a VAE bundle: the VAE lane was removed from the controller" % name)
     model = contained(store, store / (name + ".onnx"), "selected model")
     sidecar_candidate = store / (name + ".yaml")
     sidecar = contained(store, sidecar_candidate, "selected sidecar") if sidecar_candidate.exists() else None

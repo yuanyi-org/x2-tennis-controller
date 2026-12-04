@@ -29,7 +29,6 @@ wins and this index is wrong.
 | to plan a six-parameter mocap-to-pelvis fit from one floor and several pelvis tilts, without tape measurements | [`plan/PLAN-mocap-pelvis-multipose-floor-fit.md`](plan/PLAN-mocap-pelvis-multipose-floor-fit.md) |
 | to continue the 112-wide / 29-action tennis controller work in a fresh session, or to see what is done, what is untested, and the ordered follow-ups | [`operator/HANDOVER-112-WIDE-CONTROLLER.md`](operator/HANDOVER-112-WIDE-CONTROLLER.md) |
 | to replay one recorded run in 3D with pause, scrub, step forward and step backward, or to build that player | [`operator/REPLAY-VIEWER.md`](operator/REPLAY-VIEWER.md) — how to run it — and the survey in [`operator/HANDOVER-REPLAY-VIEWER.md`](operator/HANDOVER-REPLAY-VIEWER.md) |
-| to see what a plan window actually commands | [`operator/STATE-WINDOW-VISUALIZER.md`](operator/STATE-WINDOW-VISUALIZER.md) |
 | to diagnose a safety latch | [`operator/SENSOR-WATCHDOG-DIAGNOSTICS.md`](operator/SENSOR-WATCHDOG-DIAGNOSTICS.md), [`operator/RECEIVE-STALL-DEBUG.md`](operator/RECEIVE-STALL-DEBUG.md), and the 2026-10-28 stall handover [`operator/HANDOVER-SENSOR-STALE-EXECUTOR-STALL.md`](operator/HANDOVER-SENSOR-STALE-EXECUTOR-STALL.md) |
 | to calibrate the tennis stereo pair (chessboard), or to measure the camera-to-pelvis mount | [`ESS/x2/docs/operator/TENNIS-CAMERA-CALIBRATION.md`](../../ESS/x2/docs/operator/TENNIS-CAMERA-CALIBRATION.md), and the run-it-in-a-fresh-session entry point [`TENNIS-CAMERA-CALIBRATION-HANDOVER.md`](../../ESS/x2/docs/operator/TENNIS-CAMERA-CALIBRATION-HANDOVER.md) — in the ESS repository |
 | to start the tennis perception stack, or to read what it publishes and in which frame | [`TENNIS-PERCEPTION-INTERFACE.md`](../../ESS/x2/docs/operator/TENNIS-PERCEPTION-INTERFACE.md) — in the ESS repository |
@@ -112,7 +111,6 @@ acceptance and handoff records) and `logs/diagnostics/` (per-investigation artif
 | [`RECEIVE-STALL-DEBUG.md`](operator/RECEIVE-STALL-DEBUG.md) | Enabling `X2_RECEIVE_DEBUG=1` and reading the receive-path diagnostics |
 | [`SENSOR-WATCHDOG-DIAGNOSTICS.md`](operator/SENSOR-WATCHDOG-DIAGNOSTICS.md) | The 1 Hz receive diagnostic line, its fields, and what it does and does not prove |
 | [`HANDOVER-SENSOR-STALE-EXECUTOR-STALL.md`](operator/HANDOVER-SENSOR-STALE-EXECUTOR-STALL.md) | The 2026-10-28 `sensor_stale` latch: evidence that the IMU was healthy and the executor stalled 336 ms, what is ruled out, and the two open causes |
-| [`STATE-WINDOW-VISUALIZER.md`](operator/STATE-WINDOW-VISUALIZER.md) | Rendering a recorded 135-D plan window as robot poses, with the IK residual on every image |
 | [`HANDOVER-REPLAY-VIEWER.md`](operator/HANDOVER-REPLAY-VIEWER.md) | The task, the data contract, and the tool survey for an interactive replay player: what `tools/replay_run.py` already does, the candidate viewers with their step semantics and licences, the acceptance values, and the twelve traps |
 | [`REPLAY-VIEWER.md`](operator/REPLAY-VIEWER.md) | Running the interactive replay viewer: launch command, controls, the readout fields, the row-versus-tick rule, the two derived markers and their reference values, and what it does not do |
 
@@ -141,7 +139,6 @@ point there. Their index is [`../../ESS/x2/docs/README.md`](../../ESS/x2/docs/RE
 | `logs/diagnostics/` | Per-investigation reports, manifests and measurements |
 | `analysis/` | Analysis tools with their own `README.md` (replay controller, native capture, root-state estimator) |
 | `shim/` | The simulator shim, `shim/README.md` |
-| `x2_controller/x2_rl_deploy_controller/tools/diffusion_d5/README.md` | Bundle tooling, the trace reader and the state-window visualiser |
 
 ## Keeping this index correct
 

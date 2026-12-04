@@ -81,8 +81,7 @@ Reference artifacts from this session:
 | `~/data/robot162_runs/rank_bounces.py` | contact gate, contact ranking, post-contact ball path |
 | `~/data/robot162_runs/racket_vs_body.py` | plate-to-body clearance per tick, in FK |
 
-Do not confuse this with [`STATE-WINDOW-VISUALIZER.md`](STATE-WINDOW-VISUALIZER.md). That tool
-renders a D5 planner window; this one replays hardware evidence.
+Do not confuse this with the evidence replay: that viewer renders a planning window.
 
 ## 4. The data contract
 

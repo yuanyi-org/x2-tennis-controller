@@ -118,17 +118,17 @@ relative and can be overridden (`X2_AIMDK_MSGS_DIR`, `X2_CONTROLLER_SRC_DIR`,
 ### Test status
 
 `./scripts/build_local.sh --test` builds every test target and runs `ctest`:
-**39 of 47 tests pass**. The 8 failures also fail in the original `x2_docker`
-checkout; this repository did not cause them.
+**27 of 34 tests pass**. The removed VAE, diffusion and flow-matching lanes took
+their thirteen test targets with them. No remaining failure comes from the
+removal.
 
 | Test | Cause |
 |---|---|
 | `runtime_wiring_tests` | Source/test drift: the standing engage path calls `RequestManagerOwnership(policy_family_owner::kStandingPolicy, ...)`, the test expects `identity.manager_runner_id`. |
 | `loader_contract_tests` | `config/hardware/x2_sim_harness.yaml` names `x2_velocity_recovery-n25.onnx` (artifact, not committed) and an absolute vendor ONNX path. |
-| `structure_check` | `tools/structure_allowlist.json` is stale: 7 files exceed 1200 lines, 5 are allowlisted. |
-| `cmake_targets_parse` | `x2_vae_loader_gate` uses `X2_POLICY_STACK_SOURCES`, which the parser cannot resolve. |
-| `flake8`, `pep257`, `uncrustify` | Pre-existing style failures in unchanged files. |
-| `lint_cmake` | Three indentation errors in `CMakeLists.txt` (lines 218, 219, 670). |
+| `flake8`, `pep257` | Pre-existing style failures in files this repository does not change. |
+| `lint_cmake` | Two indentation errors in `CMakeLists.txt` (lines 174 and 175) that predate the policy-lane removal. |
+| `uncrustify` | The image's `ament_uncrustify` configuration sets `sp_cpp_lambda_paren`, which the installed `uncrustify` no longer accepts, so the tool exits non-zero on every file. |
 
 `xmllint` needs network access to fetch `package_format3.xsd`. It passes in a
 container with network and fails under `--network none`.
@@ -137,8 +137,8 @@ container with network and fails under `--network none`.
 
 1. The two committed models are `x2_qianghuo_dr.onnx` and `x2_velocity_standing.onnx`.
    Configurations that name other models (`x2_velocity_recovery-n25.onnx`,
-   `x2_tennis*.onnx`, VAE and diffusion bundles) fail `--check-config` until those
-   artifacts are supplied in `config/rl_model/`. `cross-aarch64/versions.env` names
+   `x2_tennis*.onnx`) fail `--check-config` until those artifacts are supplied in
+   `config/rl_model/`. `cross-aarch64/versions.env` names
    `x2_velocity_recovery-n25.onnx` for the hardware release; override
    `X2_STANDING_POLICY_ONNX` or supply the file.
 2. `tests/loader_json_contract.sh` and several `tools/` scripts contain absolute paths
