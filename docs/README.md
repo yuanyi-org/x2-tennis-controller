@@ -9,7 +9,7 @@ wins and this index is wrong.
 
 | You want | Read |
 |---|---|
-| the fixed meaning of row, window, tick, record, entry | [`glossary.md`](glossary.md) |
+| the fixed meaning of a controller tick | [`glossary.md`](glossary.md) |
 | to run the simulator and the controller | [`../README.md`](../README.md) (quick start, workflow, bundle families) |
 | the D5 lane end to end | [`plan/PLAN-diffusion-d5-controller.md`](plan/PLAN-diffusion-d5-controller.md) |
 | the frozen D5 dimensions and interfaces | [`plan/D5_SIM_INTERFACES.md`](plan/D5_SIM_INTERFACES.md) |
@@ -46,7 +46,7 @@ wins and this index is wrong.
 | `operator/` | Procedures an operator runs at the keyboard or in a shell | imperative how-to, with the commands and the meaning of each printed field |
 | `plan/` | Designs, implementation plans and frozen interface notes | a dated plan with an explicit `Status:` line; some are contracts (`D5_SIM_*`) |
 | `reports/` | Investigation findings | a dated report with reproduced evidence and stated limits |
-| `glossary.md` (a file, not a folder) | The five words every document here relies on: row, window, tick, record, entry | a fixed definition, changed only with the operator |
+| `glossary.md` (a file, not a folder) | The one word every document here relies on: tick | a fixed definition, changed only with the operator |
 
 Evidence that is tied to one run does not live here. It lives under `orchestration/` (dated
 acceptance and handoff records) and `logs/diagnostics/` (per-investigation artifacts).

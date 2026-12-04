@@ -116,9 +116,8 @@ def main():
         if role is not None:
             entry["role"] = role
         sidecar = os.path.splitext(path)[0] + ".yaml"
-        # A version-2 VAE bundle is selected by its descriptor (<name>.yaml), which is then its
-        # own stem plus .yaml. Recording a file as its own sidecar would be meaningless; the
-        # descriptor already hashes the whole bundle closure.
+        # An in-store symlink can make a file its own sidecar; recording one path twice would
+        # describe a file as its own metadata.
         if os.path.isfile(sidecar) and os.path.realpath(sidecar) != os.path.realpath(path):
             entry["sidecar_path"] = os.path.relpath(sidecar, os.path.dirname(args.out))
             entry["sidecar_sha256"] = sha256(sidecar)
