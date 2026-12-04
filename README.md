@@ -135,11 +135,12 @@ container with network and fails under `--network none`.
 
 ## Known follow-ups after the split
 
-1. Three models are committed: `x2_qianghuo_dr.onnx` (tracking),
-   `x2_velocity_standing.onnx` (standing) and `x2_velocity_recovery-n25.onnx`, which
-   `config/hardware/x2_sim_harness.yaml` and `cross-aarch64/versions.env` name.
-   `config/hardware/x2_tennis.yaml` names a tennis export that is not committed; supply it
-   in `config/rl_model/` or override `X2_STANDING_POLICY_ONNX` for a release.
+1. Five models are committed: `x2_qianghuo_dr.onnx` (tracking),
+   `x2_velocity_standing.onnx` (standing), `x2_velocity_recovery-n25.onnx` (harness and
+   hardware release), `x2_velocity_tennis.onnx` (tennis) and
+   `x2_velocity_standing_carry_vel.onnx` (the tennis carry pose).  Every shipped
+   configuration loads from this directory.  `cross-aarch64/versions.env` still allows
+   `X2_STANDING_POLICY_ONNX` to override the hardware release model.
 2. `tests/loader_json_contract.sh` and several `tools/` scripts contain absolute paths
    to this workstation (`~/projects/mjlab`, `~/projects/deploy/third_party`). They are
    development gates, not build dependencies.

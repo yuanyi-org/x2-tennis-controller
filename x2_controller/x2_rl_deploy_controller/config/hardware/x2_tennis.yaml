@@ -5,9 +5,10 @@
 # block whose provenance is unchanged keeps the value x2_standing.yaml gives it; read that file
 # for the measurement chain behind them.
 #
-# THE EXPORT IS NOT IN THE TREE YET.  `policy.path` below names
-# ../rl_model/x2_velocity_tennis.onnx, which must be installed before a launch: the loader refuses
-# a missing file, so a launch without it fails before the node starts and nothing is commanded.
+# THE EXPORT IS IN THE TREE.  `policy.path` below names
+# ../rl_model/x2_velocity_tennis.onnx (sha256 4643aa54eb775dbf10af3b319c5943a30b5e65d014a80a79e9394dc6a527fe9d,
+# the `p4-bed30` export with the measured right-arm kd, active in x2_docker on 2026-12-01).
+# A launch still fails before the node starts if the file is missing, so a release must carry it.
 #
 # The export's ONNX metadata decides the layout; two tennis layouts are accepted, both with the
 # ball term LAST and nothing else after it:
@@ -46,7 +47,7 @@ profile:
 
 policy:
   adapter: velocity
-  # NOT INSTALLED YET: see the header.  The loader refuses a missing file.
+  # See the header for the export's provenance and checksum.
   path: "../rl_model/x2_velocity_tennis.onnx"
   expect_input: obs            # [1, 112] - six standing terms then ball_hist_pelvis ([1, 105] with ball_pos)
   expect_output: actions       # [1, 29] with the 112-wide layout, [1, 31] with the 105-wide one
