@@ -1,6 +1,7 @@
-// Controller-configuration tests for the D5 execution-provider selection.
-// These tests do not load a bundle. They prove unknown and malformed provider values fail
-// before a runtime can select an execution provider.
+// Controller-configuration tests for the ONNX Runtime execution-provider selection.
+// These tests do not load a bundle. They prove that the `joint_pose` block retains a valid
+// provider and that unknown or malformed provider values fail before a runtime can select an
+// execution provider.
 
 #include "x2_rl_deploy_controller/hardware_config.h"
 
@@ -24,14 +25,7 @@ void Check(bool condition, const std::string& message)
 std::string Config(const std::string& provider)
 {
   return "policy:\n  path: /tmp/not-loaded.onnx\n"
-         "sim:\n"
-         "  diffusion:\n"
-         "    snapshot: /tmp/d5-snapshot.bin\n"
-         "    expected_bodies: [pelvis, left_hip_roll_link, left_knee_link, left_ankle_roll_link, "
-         "right_hip_roll_link, right_knee_link, right_ankle_roll_link, torso_link, "
-         "left_shoulder_roll_link, left_elbow_link, left_wrist_yaw_link, left_wrist_pitch_link, "
-         "left_wrist_roll_link, right_shoulder_roll_link, right_elbow_link, right_wrist_yaw_link, "
-         "right_wrist_pitch_link, right_wrist_roll_link, head_yaw_link, head_pitch_link]\n" +
+         "joint_pose:\n" +
          provider;
 }
 
@@ -59,46 +53,52 @@ std::string Errors(const HardwareConfigLoad& loaded)
 int main()
 {
   {
-    const HardwareConfigLoad loaded = Load(Config("    execution_provider: cpu\n"), "-cpu");
+    const HardwareConfigLoad loaded = Load(Config("  execution_provider: cpu\n"), "-cpu");
     Check(loaded.errors.empty(), "cpu provider config is accepted (" + Errors(loaded) + ")");
-    Check(loaded.config.sim.diffusion.execution_provider.name == "cpu",
+    Check(loaded.config.joint_pose.configured, "joint_pose block is retained");
+    Check(loaded.config.joint_pose.execution_provider.name == "cpu",
           "cpu provider is retained in controller config");
   }
   {
-    const HardwareConfigLoad loaded = Load(Config("    execution_provider: tensorrt\n"), "-trt");
+    const HardwareConfigLoad loaded = Load(Config("  execution_provider: tensorrt\n"), "-trt");
     Check(loaded.errors.empty(), "TensorRT provider config is structurally accepted (" + Errors(loaded) + ")");
-    Check(loaded.config.sim.diffusion.execution_provider.name == "tensorrt",
+    Check(loaded.config.joint_pose.execution_provider.name == "tensorrt",
           "TensorRT provider is retained in controller config");
-    Check(loaded.config.sim.diffusion.execution_provider.trt_tf32_enable,
+    Check(loaded.config.joint_pose.execution_provider.trt_tf32_enable,
           "TensorRT defaults to the validated TF32 path");
-    Check(!loaded.config.sim.diffusion.execution_provider.trt_fp16_enable,
+    Check(!loaded.config.joint_pose.execution_provider.trt_fp16_enable,
           "TensorRT defaults to fp16 disabled");
   }
   {
-    const HardwareConfigLoad loaded = Load(Config("    execution_provider: made_up\n"), "-unknown");
+    const HardwareConfigLoad loaded = Load(Config("  execution_provider: made_up\n"), "-unknown");
     Check(!loaded.errors.empty(), "unknown provider is refused by config validation");
-    Check(Errors(loaded).find("one of 'cpu', 'cuda' or 'tensorrt'") != std::string::npos,
-          "unknown provider error names the accepted values");
+    Check(Errors(loaded).find("joint_pose.execution_provider is unknown ('made_up')") != std::string::npos,
+          "unknown provider error names the key and the value");
   }
   {
-    const HardwareConfigLoad loaded = Load(Config("    execution_provider: [tensorrt]\n"), "-malformed");
+    const HardwareConfigLoad loaded = Load(Config("  execution_provider: [tensorrt]\n"), "-malformed");
     Check(!loaded.errors.empty(), "sequence provider value is refused");
     Check(Errors(loaded).find("must be 'cpu', 'cuda' or 'tensorrt'") != std::string::npos,
           "malformed provider error names the required shape");
   }
   {
-    const HardwareConfigLoad loaded = Load(
-        Config("    execution_provider:\n      name: tensorrt\n      trt_tf32_enable: false\n"), "-tf32");
-    Check(!loaded.errors.empty(), "TensorRT TF32 disable request is refused by config validation");
-    Check(Errors(loaded).find("cannot disable TensorRT TF32") != std::string::npos,
-          "TensorRT TF32 trap is explicit in config validation");
+    const HardwareConfigLoad loaded = Load(Config("  unexpected: true\n"), "-field");
+    Check(!loaded.errors.empty(), "unknown joint_pose field is refused");
+    Check(Errors(loaded).find("unknown field 'unexpected'") != std::string::npos,
+          "unknown joint_pose field is named");
   }
   {
-    const HardwareConfigLoad loaded = Load(
-        Config("    execution_provider:\n      name: cpu\n      unexpected: true\n"), "-field");
-    Check(!loaded.errors.empty(), "unknown provider mapping field is refused");
-    Check(Errors(loaded).find("unknown field 'unexpected'") != std::string::npos,
-          "unknown provider mapping field is named");
+    const HardwareConfigLoad loaded = Load(Config("  device_id: -1\n"), "-device");
+    Check(!loaded.errors.empty(), "negative device id is refused");
+    Check(Errors(loaded).find("joint_pose.device_id must be >= 0") != std::string::npos,
+          "negative device id error names the key");
+  }
+  {
+    const HardwareConfigLoad loaded = Load("policy:\n  path: /tmp/not-loaded.onnx\n", "-absent");
+    Check(loaded.errors.empty(), "an absent block is accepted (" + Errors(loaded) + ")");
+    Check(!loaded.config.joint_pose.configured, "an absent block leaves the provider at the CPU default");
+    Check(loaded.config.joint_pose.execution_provider.name == "cpu",
+          "an absent block keeps the cpu provider");
   }
 
   if (failures == 0) std::cout << "ORT provider config tests: all passed\n";

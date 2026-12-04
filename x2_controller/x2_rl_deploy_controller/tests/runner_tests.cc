@@ -14,7 +14,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -24,7 +23,6 @@
 #include "x2_rl_deploy_controller/policy_manager.h"
 #include "x2_rl_deploy_controller/source_runners.h"
 #include "x2_rl_deploy_controller/twist_command_source.h"
-#include "x2_rl_deploy_controller/vae_runner.h"
 #include "test_support.h"
 
 using x2_test::failures;
@@ -341,94 +339,6 @@ Observation AdapterObservation(SourceRunnerBase* runner, const std::string& adap
   return observation;
 }
 
-std::vector<std::string> VaeJointNames()
-{
-  return {"left_hip_pitch_joint", "left_hip_roll_joint", "left_hip_yaw_joint", "left_knee_joint",
-          "left_ankle_pitch_joint", "left_ankle_roll_joint", "right_hip_pitch_joint",
-          "right_hip_roll_joint", "right_hip_yaw_joint", "right_knee_joint", "right_ankle_pitch_joint",
-          "right_ankle_roll_joint", "waist_yaw_joint", "waist_pitch_joint", "waist_roll_joint",
-          "left_shoulder_pitch_joint", "left_shoulder_roll_joint", "left_shoulder_yaw_joint",
-          "left_elbow_joint", "left_wrist_yaw_joint", "left_wrist_pitch_joint", "left_wrist_roll_joint",
-          "right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_shoulder_yaw_joint",
-          "right_elbow_joint", "right_wrist_yaw_joint", "right_wrist_pitch_joint", "right_wrist_roll_joint",
-          "head_yaw_joint", "head_pitch_joint"};
-}
-
-std::string VaeMotionJson(const std::vector<std::string>& names, int frames)
-{
-  std::ostringstream out;
-  out << "{\"format\":\"mjlab-vae-motion\",\"version\":2,\"frames\":"
-      << frames << ",\"fps\":50,\"joint_order\":[";
-  for (std::size_t i = 0; i < names.size(); ++i) out << (i ? "," : "") << "\"" << names[i] << "\"";
-  out << "],\"q\":[";
-  for (int frame = 0; frame < frames; ++frame) {
-    out << (frame ? "," : "") << "[";
-    for (std::size_t i = 0; i < names.size(); ++i) out << (i ? "," : "") << (i + frame);
-    out << "]";
-  }
-  out << "],\"dq\":[";
-  for (int frame = 0; frame < frames; ++frame) {
-    out << (frame ? "," : "") << "[";
-    for (std::size_t i = 0; i < names.size(); ++i) out << (i ? "," : "") << (0.1 * frame);
-    out << "]";
-  }
-  out << "],\"anchor_quat_wxyz\":[";
-  for (int frame = 0; frame < frames; ++frame) out << (frame ? "," : "") << "[1,0,0,0]";
-  return out.str() + "]}";
-}
-
-VaeDeploymentContract TestVaeContract(const std::vector<std::string>& names)
-{
-  VaeDeploymentContract contract;
-  contract.policy_id = "vae-runner-test";
-  contract.model_id = "vae-model-test";
-  contract.contract_id = "vae-contract-test";
-  contract.teacher_id = "vae-teacher-test";
-  contract.version = 2;
-  contract.reference_dim = 68;
-  contract.conditioning_dim = 99;
-  contract.latent_dim = 32;
-  contract.action_dim = static_cast<int>(names.size());
-  contract.control_hz = 50.0;
-  contract.control_period_s = 0.02;
-  contract.reference_fps = 50.0;
-  contract.endpoint = "hold_final_reference_continue_inference";
-  contract.joint_names = names;
-  contract.default_joint_position.resize(names.size());
-  contract.action_scales.assign(names.size(), 0.25F);
-  contract.kp.assign(names.size(), 40.0F);
-  contract.kd.assign(names.size(), 2.0F);
-  for (std::size_t i = 0; i < names.size(); ++i) contract.default_joint_position[i] = 0.1F + 0.001F * i;
-  contract.normalized_action_semantics = "raw_normalized_joint_position_action";
-  contract.anchor_name = "torso_link";
-  contract.anchor_source = "compiled_body_orientation";
-  contract.deployment_measurement_requirement = "pelvis_imu_plus_waist_fk";
-  contract.anchor_body_index = 15;
-  contract.imu_source = ImuSource::PELVIS;
-  contract.anchor_contract.anchor = TrackingAnchor::TORSO;
-  contract.anchor_contract.body_name = "torso_link";
-  contract.anchor_contract.body_index = 15;
-  contract.anchor_contract.imu_source = ImuSource::PELVIS;
-  contract.anchor_contract.orientation_source = "pelvis_imu_plus_waist_fk";
-  contract.valid = true;
-  return contract;
-}
-
-VaeSensorSnapshot TestVaeSensor(const std::vector<std::string>& names,
-                                const Eigen::VectorXd& measured)
-{
-  VaeSensorSnapshot sensor;
-  sensor.projected_gravity = Eigen::Vector3f(0.0F, 0.0F, -1.0F);
-  sensor.gyro = Eigen::Vector3f(0.01F, 0.02F, 0.03F);
-  sensor.joint_position.resize(static_cast<Eigen::Index>(names.size()));
-  sensor.joint_velocity = Eigen::VectorXf::Zero(static_cast<Eigen::Index>(names.size()));
-  for (std::size_t i = 0; i < names.size(); ++i) sensor.joint_position(static_cast<Eigen::Index>(i)) = measured(static_cast<Eigen::Index>(i));
-  sensor.pelvis_quat_w = Eigen::Quaternionf::Identity();
-  sensor.torso_quat_w = Eigen::Quaternionf::Identity();
-  sensor.waist_ypr = Eigen::Vector3f::Zero();
-  return sensor;
-}
-
 SourceRunnerOptions PolicyOptions(const std::string& id, const std::string& adaptor,
                                   const PolicyMetadata& metadata, std::size_t observation_size,
                                   const Eigen::VectorXd& measured)
@@ -447,47 +357,6 @@ SourceRunnerOptions PolicyOptions(const std::string& id, const std::string& adap
   options.initial_stiffness = Eigen::VectorXd::Constant(measured.size(), 2.0);
   options.initial_damping = Eigen::VectorXd::Constant(measured.size(), 0.2);
   return options;
-}
-
-VaeRunnerOptions VaeOptions(const std::string& id, const std::string& adaptor,
-                            const std::vector<std::string>& names,
-                            const Eigen::VectorXd& measured)
-{
-  VaeRunnerOptions options;
-  options.contract = TestVaeContract(names);
-  PolicyMetadata metadata = MakeMetadata(names, 0.0);
-  metadata.default_joint_pos.assign(options.contract.default_joint_position.begin(),
-                                    options.contract.default_joint_position.end());
-  metadata.action_scale.assign(options.contract.action_scales.begin(), options.contract.action_scales.end());
-  metadata.joint_stiffness.assign(options.contract.kp.begin(), options.contract.kp.end());
-  metadata.joint_damping.assign(options.contract.kd.begin(), options.contract.kd.end());
-  options.source = PolicyOptions(id, adaptor, metadata, 0, measured);
-  options.source.cadence = Cadence{50.0, true, 1};
-  options.sensor_builder = [names, measured](const Observation&, VaeSensorSnapshot* sensor,
-                                              std::string* error) {
-    if (sensor == nullptr) {
-      if (error != nullptr) *error = "null VAE sensor output";
-      return false;
-    }
-    *sensor = TestVaeSensor(names, measured);
-    if (error != nullptr) error->clear();
-    return true;
-  };
-  return options;
-}
-
-std::unique_ptr<VaeRunner> MakeVaeRunner(const std::string& id, const std::string& adaptor,
-                                         const std::vector<std::string>& names,
-                                         const Eigen::VectorXd& measured,
-                                         std::unique_ptr<ScriptedEngine> engine)
-{
-  VaeRunnerOptions options = VaeOptions(id, adaptor, names, measured);
-  auto motion = std::make_unique<MotionReference>();
-  std::string error;
-  CHECK(motion->Load(VaeMotionJson(names, 6), names, &error));
-  auto adapter = std::make_unique<VaeTrackingAdapter>();
-  return std::make_unique<VaeRunner>(std::move(options), std::move(motion), std::move(adapter),
-                                     std::move(engine));
 }
 
 void ConfigureManager(PolicyManager* manager, const std::string& id, const std::string& adaptor,
@@ -720,142 +589,6 @@ void ManagerVendor(const std::vector<std::string>& full_names, const PolicyMetad
     CHECK(manager.ReadPublishable(&command));
     Record(FromPublished(command), sink);
   }
-}
-
-void VaeRunnerIdentityAndReceipt(const std::vector<std::string>& names)
-{
-  const Eigen::VectorXd measured = FixedMeasured(static_cast<int>(names.size()));
-  auto engine = std::make_unique<ScriptedEngine>(ActionOutput(FixedAction(31, 0.07F)));
-  ScriptedEngine* engine_ptr = engine.get();
-  auto runner = MakeVaeRunner("vae", "vae-adaptor", names, measured, std::move(engine));
-  VaeRunner* runner_ptr = runner.get();
-  PolicyManager manager(PolicyManagerConfig{FullRobotModel(names), 50.0, 3, {}, {}});
-  ConfigureManager(&manager, "vae", "vae-adaptor", std::move(runner));
-  std::string error;
-  CHECK(manager.Warm("vae", &error));
-  const Observation observation = MakeObservation("vae-adaptor", 1, 0, names, measured);
-  Tick tick = 0;
-  CHECK(TickUntilAccepted(&manager, "vae", observation, &tick, &error));
-  CHECK(manager.owner() == "vae");
-  CHECK(runner_ptr->motion()->current_frame() == 1);
-  CHECK(runner_ptr->next_step_token() == 1);
-  CHECK(engine_ptr->last_input.step_token == 1);
-  CHECK(engine_ptr->last_input.reference.size() == 68);
-  CHECK(engine_ptr->last_input.conditioning.size() == 99);
-  CHECK(engine_ptr->last_input.previous_action.size() == 31);
-  CHECK(engine_ptr->last_input.previous_action.front() == 0.0F);
-  CHECK(engine_ptr->last_input.reference.front() == 0.0F);
-
-  const VaeDeploymentContract contract = TestVaeContract(names);
-  PolicyMetadata metadata = MakeMetadata(names, 0.0);
-  metadata.default_joint_pos.assign(contract.default_joint_position.begin(), contract.default_joint_position.end());
-  metadata.action_scale.assign(contract.action_scales.begin(), contract.action_scales.end());
-  metadata.joint_stiffness.assign(contract.kp.begin(), contract.kp.end());
-  metadata.joint_damping.assign(contract.kd.begin(), contract.kd.end());
-  JointCommandPipeline reference;
-  JointCommandPipeline::Params params;
-  params.blend_s = 0.1;
-  params.clamp_to_limits = false;
-  reference.Init(metadata, params, nullptr);
-  reference.BeginEngagement(measured, Eigen::VectorXd::Constant(31, 2.0),
-                            Eigen::VectorXd::Constant(31, 0.2));
-  std::map<std::string, double> position, stiffness, damping;
-  CHECK(reference.Step(FixedAction(31, 0.07F), measured, kDtS, kGainMultiplier, {},
-                       &position, &stiffness, &damping, &error));
-  PublishedCommand command;
-  CHECK(manager.ReadPublishable(&command));
-  CHECK(command.joints.size() == names.size());
-  for (const JointCommand& joint : command.joints) {
-    CHECK_NEAR(joint.position, position.at(joint.name), 0.0);
-    CHECK_NEAR(joint.stiffness, stiffness.at(joint.name), 0.0);
-    CHECK_NEAR(joint.damping, damping.at(joint.name), 0.0);
-  }
-  std::printf("VAE runner identity: PASS frame=%d token=%llu\n", runner_ptr->motion()->current_frame(),
-              static_cast<unsigned long long>(runner_ptr->next_step_token()));
-}
-
-void VaeRunnerRunsCurrentActionInOneCall(const std::vector<std::string>& names)
-{
-  const Eigen::VectorXd measured = FixedMeasured(static_cast<int>(names.size()));
-  auto engine = std::make_unique<ScriptedEngine>(ActionOutput(FixedAction(31, 0.07F)));
-  auto runner = MakeVaeRunner("vae", "vae-adaptor", names, measured, std::move(engine));
-  VaeRunner* runner_ptr = runner.get();
-  std::string error;
-  CHECK(runner_ptr->Warm(&error));
-  const Observation observation = MakeObservation("vae-adaptor", 1, 0, names, measured);
-  ProduceResult before;
-  for (int attempt = 0; attempt < 2000; ++attempt) {
-    before = runner_ptr->Produce(observation, 1);
-    if (before.status != ProduceStatus::kNoCandidate) break;
-    std::this_thread::sleep_for(std::chrono::microseconds(500));
-  }
-  CHECK(before.status == ProduceStatus::kCandidate);
-  const Eigen::VectorXf expected = FixedAction(31, 0.07F);
-  CHECK(before.candidate.tag.step_id == 1);
-  CHECK(runner_ptr->next_step_token() == 1);
-  CHECK(before.candidate.raw_action.size() == 31);
-  for (std::size_t i = 0; i < 31; ++i) {
-    CHECK_NEAR(before.candidate.raw_action[i], static_cast<double>(expected(static_cast<Eigen::Index>(i))), 0.0);
-  }
-  std::printf("VAE single call: PASS token=%llu\n",
-              static_cast<unsigned long long>(before.candidate.tag.step_id));
-}
-
-void VaeRunnerAcceptanceAdvancesReferenceOnce(const std::vector<std::string>& names)
-{
-  const Eigen::VectorXd measured = FixedMeasured(static_cast<int>(names.size()));
-  auto engine = std::make_unique<ScriptedEngine>(ActionOutput(FixedAction(31, 0.07F)));
-  ScriptedEngine* engine_ptr = engine.get();
-  auto runner = MakeVaeRunner("vae", "vae-adaptor", names, measured, std::move(engine));
-  VaeRunner* runner_ptr = runner.get();
-  PolicyManager manager(PolicyManagerConfig{FullRobotModel(names), 50.0, 3, {}, {}});
-  ConfigureManager(&manager, "vae", "vae-adaptor", std::move(runner));
-  std::string error;
-  CHECK(manager.Warm("vae", &error));
-  const Observation observation = MakeObservation("vae-adaptor", 1, 0, names, measured);
-  Tick tick = 0;
-  CHECK(TickUntilAccepted(&manager, "vae", observation, &tick, &error));
-  // The first request carries the entry history: there is no predecessor, so the seed is zero.
-  CHECK(engine_ptr->last_input.previous_action.size() == std::size_t{31});
-  CHECK_NEAR(engine_ptr->last_input.previous_action.front(), 0.0F, 0.0);
-  for (int expected = 1; expected <= 3; ++expected) {
-    CHECK(runner_ptr->motion()->current_frame() == expected);
-    CHECK(runner_ptr->next_step_token() == static_cast<std::uint64_t>(expected));
-    if (expected == 3) break;
-    CHECK(TickUntilAccepted(&manager, "vae", observation, &tick, &error));
-  }
-  // The last accepted tick's request carries the action accepted on the previous tick, so the
-  // history chains through Acknowledge(true) and BeginOwnership does not replace it with a seed.
-  CHECK_NEAR(engine_ptr->last_input.previous_action.front(), FixedAction(31, 0.07F)(0), 0.0);
-  std::printf("VAE accepted ticks: PASS frames=%d tokens=%llu\n",
-              runner_ptr->motion()->current_frame(),
-              static_cast<unsigned long long>(runner_ptr->next_step_token()));
-}
-
-void VaeRunnerRejectedCommandDoesNotAdvanceReference(const std::vector<std::string>& names)
-{
-  const Eigen::VectorXd measured = FixedMeasured(static_cast<int>(names.size()));
-  auto engine = std::make_unique<ScriptedEngine>(ActionOutput(FixedAction(31, 0.07F)));
-  auto runner = MakeVaeRunner("vae", "vae-adaptor", names, measured, std::move(engine));
-  VaeRunner* runner_ptr = runner.get();
-  std::string error;
-  CHECK(runner_ptr->Warm(&error));
-  const Observation observation = MakeObservation("vae-adaptor", 1, 0, names, measured);
-  ProduceResult produced;
-  for (int attempt = 0; attempt < 2000; ++attempt) {
-    produced = runner_ptr->Produce(observation, 1);
-    if (produced.status != ProduceStatus::kNoCandidate) break;
-    std::this_thread::sleep_for(std::chrono::microseconds(500));
-  }
-  CHECK(produced.status == ProduceStatus::kCandidate);
-  const int frame_before = runner_ptr->motion()->current_frame();
-  const std::uint64_t token_before = runner_ptr->next_step_token();
-  CHECK(runner_ptr->Acknowledge(produced.candidate.tag, false, &error));
-  CHECK(runner_ptr->motion()->current_frame() == frame_before);
-  CHECK(runner_ptr->next_step_token() == token_before);
-  CHECK(error.empty());
-  std::printf("VAE rejected command: PASS frame=%d token=%llu\n", frame_before,
-              static_cast<unsigned long long>(token_before));
 }
 
 // G6 handover entry: the successor's first inference must see the predecessor's last accepted raw
@@ -1285,11 +1018,6 @@ int main(int argc, char** argv)
   HandoverSeedsFirstSuccessorInferenceAndCommand(names);
   WarmPreparationDoesNotBlockOwner(names, standing);
   TwistCommandOptIn(names, standing);
-  const std::vector<std::string> vae_names = VaeJointNames();
-  VaeRunnerIdentityAndReceipt(vae_names);
-  VaeRunnerRunsCurrentActionInOneCall(vae_names);
-  VaeRunnerAcceptanceAdvancesReferenceOnce(vae_names);
-  VaeRunnerRejectedCommandDoesNotAdvanceReference(vae_names);
   if (failures != 0) {
     std::fprintf(stderr, "runner tests: %d failure(s)\n", failures);
     return 1;

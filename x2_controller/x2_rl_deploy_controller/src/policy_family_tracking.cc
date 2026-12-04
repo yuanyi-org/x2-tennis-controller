@@ -81,23 +81,8 @@ class TrackingFamilyHost final : public PolicyFamilyHost
     }
     if (facts.rl_active) {
       // A mid-RL request never reaches the JOINT_DEFAULT gate: the run is already past it, so
-      // this block decides and returns.  The plan lane (diffusion or flow) refuses a+4 and names
-      // the key that leaves it; the vendor lane is a restart-only baseline; any other owner is a
-      // switch, which the runtime performs after this verdict.
-      if (facts.active_policy == static_cast<int>(PolicyFamilyId::FLOW_TRACKING)) {
-        verdict.action = PolicyFamilyEngageAction::REFUSE_NOT_FROM_HOLD;
-        verdict.detail =
-            "a+4 is the PPO tracking policy and this run selected a flow bundle - press 'a' then '3' "
-            "to leave the plan lane";
-        return verdict;
-      }
-      if (facts.active_policy == static_cast<int>(PolicyFamilyId::DIFFUSION_TRACKING)) {
-        verdict.action = PolicyFamilyEngageAction::REFUSE_NOT_FROM_HOLD;
-        verdict.detail =
-            "a+4 is the PPO tracking policy and this run selected a diffusion bundle - press 'a' then '3' "
-            "to leave the D5 lane";
-        return verdict;
-      }
+      // this block decides and returns.  The vendor lane is a restart-only baseline; any other
+      // owner is a switch, which the runtime performs after this verdict.
       if (facts.active_policy == static_cast<int>(PolicyFamilyId::VENDOR_TRACKING)) {
         verdict.action = PolicyFamilyEngageAction::REFUSE_VENDOR_ACTIVE;
         verdict.detail = "leave vendor tracking by restarting from JOINT_DEFAULT; mid-RL switching is disabled";

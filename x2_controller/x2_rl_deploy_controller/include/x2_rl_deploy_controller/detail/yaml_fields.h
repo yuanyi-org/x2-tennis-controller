@@ -1,7 +1,7 @@
 #pragma once
 
-// Single owner for the strict YAML/JSON field readers that the diffusion bundle, the diffusion
-// guidance table and the VAE tracking contract share.
+// Single owner for the strict YAML/JSON field readers that the joint-pose closure and the motion
+// reference share.
 //
 // The bodies and the emitted messages are the ones the callers used before this header existed:
 // a caller that switches to these functions keeps its exact error text.  Every reader fails

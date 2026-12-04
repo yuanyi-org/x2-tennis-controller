@@ -193,14 +193,14 @@ class PolicyRunner
   // These methods are called from the manager thread.  Warm() starts preparation on a
   // runner-owned thread and returns only an admission/refusal result; IsReady(), IsFaulted(),
   // observation_size() and cadence() do not wait for that preparation.  Produce() is a
-  // synchronous call: a source runner runs its engine in that call, and a diffusion runner
+  // synchronous call: a source runner runs its engine in that call, and a plan runner
   // performs one bounded, non-waiting step, so its cost belongs to the calling manager tick.
   virtual bool Warm(std::string* error) = 0;
 
   // `IsReady()` returns true only when the runner can publish a fresh command at its declared
   // cadence with no new external event, for at least `minimum_ready_window_ticks` manager ticks.
   // It is not a warmup flag: a runner whose model build finished but whose first plan does not yet
-  // exist MUST return false.  For a D5-style runner the intended implementation is an accepted
+  // exist MUST return false.  For a reference-driven runner the intended implementation is an accepted
   // plan with at least W of horizon remaining (`valid_until_tick - current_tick >= W`).
   virtual bool IsReady() const = 0;
   virtual bool IsFaulted(std::string* why) const = 0;
@@ -222,7 +222,7 @@ class PolicyRunner
   /// previous-action history and its entry blend, and to refresh the parts of the observation
   /// that depend on that seed.  Ownership is still committed only through Acknowledge() and
   /// BeginOwnership(); this call grants the runner nothing.  The default is a no-op, so a runner
-  /// that needs no entry setup (the D5 lane) is unaffected.
+  /// that needs no entry setup is unaffected.
   virtual void PrepareHandover(const HandoverContext& context, Observation* observation)
   {
     (void)context;

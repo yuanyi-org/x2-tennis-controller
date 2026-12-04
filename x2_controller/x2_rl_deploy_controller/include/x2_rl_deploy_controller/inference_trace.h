@@ -33,20 +33,6 @@ struct InferenceTraceRecord
   float time_step{0.0F};
   bool has_time_step{false};
   std::vector<float> raw_action;
-  // VAE v2 fields; absent on legacy records, preserving old readers' fields.
-  bool has_vae_request{false};
-  uint64_t policy_step_token{0};
-  int reference_frame{-1};
-  int64_t source_time_us{0};
-  int64_t encoder_duration_us{0};
-  int64_t decoder_duration_us{0};
-  std::vector<float> vae_reference;
-  std::vector<float> vae_conditioning;
-  std::vector<float> vae_previous_action;
-  std::vector<float> vae_latent;
-  std::string acceptance;
-  uint64_t accepted_clock_before{0};
-  uint64_t accepted_clock_after{0};
   std::vector<float> previous_raw_action;
   long long previous_action_seq{-1};
   std::vector<std::string> joint_names;

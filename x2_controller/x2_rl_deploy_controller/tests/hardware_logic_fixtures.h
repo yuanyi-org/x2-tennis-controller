@@ -219,8 +219,5 @@ void TestBeginTrackingValidation();
 void TestSharedValidatorInValidate();
 void TestYawAlignmentQuaternionNormalization();
 void TestPelvisBuildObservation();
-void TestGuidanceReferenceMenu();
-void TestHardwareStateHandoverGate();
-void TestVelocityGuidanceConsole();
 
 #endif  // X2_RL_DEPLOY_CONTROLLER_TESTS_HARDWARE_LOGIC_FIXTURES_H

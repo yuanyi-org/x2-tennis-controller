@@ -78,11 +78,6 @@ tracking_policy:
     start_frame: 0
     frames_per_tick: 1
 
-recovery:
-  enabled: false        # 'a'+6 still arms it per engagement
-  early_s: 0.16
-  blend_s: 0.10
-
 # The tennis ball estimate: the controller side of the perception seam.  Declaring the block is
 # what creates the subscription; the tennis family's engagement gate is the only consumer of the
 # estimate's readiness, and the observation term `ball_pos` is filled only for an export that

@@ -8,17 +8,11 @@
 # Two modes, and you must choose one explicitly:
 #
 #   --hardware  packages the legacy standing + local tracking defaults.  Repeat
-#               --include-policy NAME to add an explicit named policy: a version-1
-#               single-ONNX policy (plus its optional .yaml sidecar), a version-2/3 VAE
-#               bundle, or a D5 diffusion bundle directory
-#               (<store>/<name>/descriptor.json plus the seven assets and the optional
-#               guidance references it declares).  Each bundle is copied as one complete
-#               closure.  A D5 selection is gated against the opt-in root-state config
-#               (ROOT_STATE_CONFIG) together with --launch-mode hardware; that declaration
-#               authorizes the hardware launch, and installing the closure alone does not
-#               select or enable any policy.  The source store is never enumerated, and the
-#               bundled controller validates every selected model from the finished release
-#               layout. --policy-store is an administrative override; otherwise
+#               --include-policy NAME to add an explicit named version-1 single-ONNX policy
+#               (plus its optional .yaml sidecar).  Installing a policy alone does not select
+#               or enable it.  The source store is never enumerated, and the bundled
+#               controller validates every selected model from the finished release layout.
+#               --policy-store is an administrative override; otherwise
 #               policy_store.directory in the hardware config (or its sibling default)
 #               selects the source store.
 #
@@ -42,31 +36,6 @@ OUT_DIR=""
 INCLUDE_POLICIES=()
 POLICY_STORE_OVERRIDE=""
 POLICY_ASSET_HELPER="$SCRIPT_DIR/container/package_policy_assets.py"
-# Emits the VERIFY.txt lines for one packaged version-2 VAE bundle: the descriptor that the
-# C++ resolver selects by name plus every file of its closure.
-VAE_BUNDLE_VERIFY_LINES='
-import json, sys
-name = sys.argv[1]
-details = json.load(sys.stdin)
-print("named_policy_%s_artifact=%s" % (name, details["artifact"]))
-print("named_policy_%s_sha256=%s" % (name, details["descriptor_sha256"]))
-for entry in details["bundle"]["files"]:
-    print("named_policy_%s_bundle_%s_sha256=%s" % (name, entry["key"], entry["sha256"]))
-'
-# Emits the VERIFY.txt lines for one packaged D5 diffusion bundle: the descriptor that the C++
-# resolver selects by directory name plus every asset and guidance reference of its closure.
-D5_BUNDLE_VERIFY_LINES='
-import json, sys
-name = sys.argv[1]
-details = json.load(sys.stdin)
-print("named_policy_%s_artifact=%s" % (name, details["artifact"]))
-print("named_policy_%s_sha256=%s" % (name, details["descriptor_sha256"]))
-for entry in details["bundle"]["assets"]:
-    print("named_policy_%s_asset_%s_sha256=%s" % (name, entry["key"], entry["sha256"]))
-for entry in details["bundle"]["references"]:
-    print("named_policy_%s_reference_%s_sha256=%s" % (name, entry["id"], entry["sha256"]))
-'
-
 usage() {
   sed -n '2,28p' "$0" | sed 's/^# //'
   exit 0
@@ -121,12 +90,10 @@ if [ "$HARDWARE" = "1" ]; then
   SOURCE_POLICY_STORE="$(python3 "$POLICY_ASSET_HELPER" resolve-store --config "$STANDING_CONFIG" \
     --default "$(dirname "$MODEL")" "${store_args[@]}")" \
     || { echo "[package] cannot resolve configured policy store" >&2; exit 1; }
-  D5_POLICY_LIST=""
   REPLACED_DEFAULTS=" "
   for name in "${INCLUDE_POLICIES[@]}"; do
     # Resolve every named source before Docker/bundle work. Canonical containment prevents a
-    # symlink from being copied into an apparently valid in-bundle regular file. The family is
-    # read here so the finish-line gates can apply the D5 rule without a second resolution.
+    # symlink from being copied into an apparently valid in-bundle regular file.
     details="$(python3 "$POLICY_ASSET_HELPER" inspect --store "$SOURCE_POLICY_STORE" --name "$name" --hardware)" \
       || { echo "[package] cannot resolve --include-policy $name" >&2; exit 1; }
     artifact="$(printf '%s' "$details" | python3 -c 'import json, sys; print(json.load(sys.stdin)["artifact"])')"
@@ -147,21 +114,7 @@ if [ "$HARDWARE" = "1" ]; then
       echo "[package] note: --include-policy $name is also a pinned default; the included copy replaces it" >&2
       REPLACED_DEFAULTS="$REPLACED_DEFAULTS$name "
     done
-    family="$(printf '%s' "$details" | python3 -c 'import json, sys; print(json.load(sys.stdin)["family"])')"
-    if [ "$family" = diffusion_tracking ]; then
-      D5_POLICY_LIST="$D5_POLICY_LIST $name "
-      echo "[package] $name: diffusion_tracking bundle (hardware gate: $(basename "$ROOT_STATE_CONFIG") + --launch-mode hardware)"
-    fi
   done
-  # A D5 selection needs the opt-in root-state config in the bundle: its measured-state
-  # declaration, together with --launch-mode hardware, is what authorizes the launch. The
-  # bundle's frozen `simulation_only: true` field is a closure-format invariant and authorizes
-  # nothing. Without the config the controller would refuse the launch, so an incomplete release
-  # must fail here, not on the robot.
-  if [ -n "$D5_POLICY_LIST" ] && [ ! -f "$ROOT_STATE_CONFIG" ]; then
-    echo "[package] a diffusion_tracking selection needs the opt-in root-state config: $ROOT_STATE_CONFIG" >&2
-    exit 1
-  fi
 else
   MODEL="$POLICY_ONNX"
   CONTRACT=tracking
@@ -217,7 +170,7 @@ cp -f "/tmp/onnxruntime-license-extract/onnxruntime-linux-aarch64-${ONNXRUNTIME_
 cp -f "/tmp/onnxruntime-license-extract/onnxruntime-linux-aarch64-${ONNXRUNTIME_VERSION}/ThirdPartyNotices.txt" \
       "$BUNDLE_DIR/third_party/onnxruntime/ThirdPartyNotices.txt"
 
-# The hardware robot runs ONNX Runtime 1.23.0, which is what the D5 lane's TensorRT provider
+# The hardware robot runs ONNX Runtime 1.23.0, which is what the release's ONNX provider
 # needs.  The archive above is the 1.23.2 CPU build, and ONNX Runtime exports versioned
 # symbols, so a binary linked against 1.23.2 requires VERS_1.23.2 and fails to load against
 # 1.23.0.  When the 1.23.0 aarch64 runtime has been fetched into the ignored cache, ship it
@@ -267,9 +220,7 @@ if [ "$HARDWARE" = "1" ]; then
   cp -f "$MODEL" "$BUNDLE_DIR/config/rl_model/$(basename "$MODEL")"
   cp -f "$TRACKING_ONNX" "$BUNDLE_DIR/config/rl_model/$(basename "$TRACKING_ONNX")"
   # Named assets are opt-in and copied only after canonical source-store containment.
-  # A version-2 VAE bundle is copied as its whole closure (descriptor plus the five files it
-  # names) at the declared relative paths, so the C++ resolver selects it by name and the
-  # graphs can never be mistaken for runnable top-level policies. Vendor sidecars are
+  # A version-1 policy is one .onnx plus its optional .yaml sidecar; vendor sidecars are
   # simulation-only and are rejected by the helper before any copy.
   for name in "${INCLUDE_POLICIES[@]}"; do
     # The helper refuses to overwrite an existing destination, which is right for an ordinary
@@ -285,13 +236,6 @@ if [ "$HARDWARE" = "1" ]; then
       --dest "$BUNDLE_DIR/config/rl_model" --hardware >/dev/null
   done
   SHIPPED_CONFIG="$BUNDLE_DIR/config/hardware/$(basename "$STANDING_CONFIG")"
-  # The root-state config ships beside the standing config (the sibling copy above already takes
-  # it when it lives in the same directory). A D5 selection needs it in the bundle.
-  SHIPPED_ROOT_STATE_CONFIG="$BUNDLE_DIR/config/hardware/$(basename "$ROOT_STATE_CONFIG")"
-  if [ -n "$D5_POLICY_LIST" ] && [ ! -f "$SHIPPED_ROOT_STATE_CONFIG" ]; then
-    cp -f "$ROOT_STATE_CONFIG" "$BUNDLE_DIR/config/hardware/"
-  fi
-
   echo "--- Gate F (fail-closed): structural check ---"
   mkdir -p "$WORK_DIR/verify"
   docker run --rm --platform linux/arm64 \
@@ -374,21 +318,6 @@ echo "--- launcher + readme ---"
 cp -f "$SCRIPT_DIR/templates/env.sh" "$BUNDLE_DIR/bin/env.sh"
 cp -f "$LAUNCH_TEMPLATE" "$BUNDLE_DIR/bin/launch.sh"
 chmod +x "$BUNDLE_DIR/bin/"*.sh
-if [ "$HARDWARE" = "1" ]; then
-  # Root-state estimator (Stage A). It ships only in a hardware release, at the path
-  # bin/launch.sh runs it from: bin/estimator/. The two files are copied from the repository
-  # working tree, which stays the single source of truth, and the existing SHA256SUMS step
-  # covers them because it hashes every file in the bundle.
-  echo "--- bin/estimator (root-state estimator) ---"
-  ESTIMATOR_SRC="$REPO_DIR/analysis/root_state_estimator"
-  for f in root_state_kf_node.py planar_ekf.py; do
-    [ -f "$ESTIMATOR_SRC/$f" ] || { echo "[package] estimator source missing: $ESTIMATOR_SRC/$f" >&2; exit 1; }
-  done
-  mkdir -p "$BUNDLE_DIR/bin/estimator"
-  cp -f "$ESTIMATOR_SRC/root_state_kf_node.py" "$ESTIMATOR_SRC/planar_ekf.py" "$BUNDLE_DIR/bin/estimator/"
-  chmod 0755 "$BUNDLE_DIR/bin/estimator/"*.py
-  ls "$BUNDLE_DIR/bin/estimator/" | sed 's/^/  + /'
-fi
 sed -e "s|<release-id>|$RELEASE_ID|g" "$README_TEMPLATE" > "$BUNDLE_DIR/RELEASE_README.md"
 
 echo "--- manifest + checksums ---"
@@ -414,16 +343,9 @@ if [ "$HARDWARE" = "1" ]; then
     case "$REPLACED_DEFAULTS" in
       *" $name "*) echo "[package] manifest: $name is described once, under its role"; continue ;;
     esac
-    # A named selection is either a version-1 single-ONNX policy, a version-2/3 VAE bundle or a
-    # D5 diffusion bundle directory. Only the descriptor is the selection artifact for a bundle:
-    # no component graph is a runnable policy, so recording encoder.onnx as the manifest model
-    # would be a lie.
+    # A named selection is a version-1 single-ONNX policy; a sidecar is described with its model.
     if [ -f "$BUNDLE_DIR/config/rl_model/$name.onnx" ]; then
       artifact="$name.onnx"
-    elif [ -f "$BUNDLE_DIR/config/rl_model/$name.yaml" ]; then
-      artifact="$name.yaml"
-    elif [ -f "$BUNDLE_DIR/config/rl_model/$name/descriptor.json" ]; then
-      artifact="$name/descriptor.json"
     else
       echo "[package] included policy '$name' produced no packaged artifact" >&2; exit 1
     fi
@@ -457,31 +379,9 @@ env \
   if [ "$HARDWARE" = "1" ]; then
     echo "config_sha256=$(sha256sum "$SHIPPED_CONFIG" | awk '{print $1}')"
     echo "tracking_onnx_sha256=$(sha256sum "$TRACKING_ONNX" | awk '{print $1}')"
-    # The estimator the launcher runs is a released input too, not just the models.
-    for f in root_state_kf_node.py planar_ekf.py; do
-      echo "estimator_${f%.py}_sha256=$(sha256sum "$BUNDLE_DIR/bin/estimator/$f" | awk '{print $1}')"
-    done
     for name in "${INCLUDE_POLICIES[@]}"; do
-      if [ -f "$BUNDLE_DIR/config/rl_model/$name.onnx" ]; then
-        echo "named_policy_${name}_sha256=$(sha256sum "$BUNDLE_DIR/config/rl_model/$name.onnx" | awk '{print $1}')"
-        [ ! -f "$BUNDLE_DIR/config/rl_model/$name.yaml" ] || echo "named_policy_${name}_sidecar_sha256=$(sha256sum "$BUNDLE_DIR/config/rl_model/$name.yaml" | awk '{print $1}')"
-      elif [ -f "$BUNDLE_DIR/config/rl_model/$name/descriptor.json" ]; then
-        # Re-resolve the packaged D5 bundle through the same helper that wrote it: this fails if
-        # the copied descriptor or any declared asset/reference is incomplete or altered, so a
-        # truncated bundle can never be recorded as shipped.
-        bundle_details="$(python3 "$POLICY_ASSET_HELPER" inspect --store "$BUNDLE_DIR/config/rl_model" \
-          --name "$name" --hardware)" \
-          || { echo "[package] packaged D5 bundle '$name' does not re-resolve in the release store" >&2; exit 1; }
-        printf '%s\n' "$bundle_details" | python3 -c "$D5_BUNDLE_VERIFY_LINES" "$name"
-      else
-        # Re-resolve the packaged bundle through the same helper that wrote it: this fails if
-        # the copied descriptor or closure is incomplete or altered, so a truncated bundle can
-        # never be recorded as shipped.
-        bundle_details="$(python3 "$POLICY_ASSET_HELPER" inspect --store "$BUNDLE_DIR/config/rl_model" \
-          --name "$name" --hardware)" \
-          || { echo "[package] packaged VAE bundle '$name' does not re-resolve in the release store" >&2; exit 1; }
-        printf '%s\n' "$bundle_details" | python3 -c "$VAE_BUNDLE_VERIFY_LINES" "$name"
-      fi
+      echo "named_policy_${name}_sha256=$(sha256sum "$BUNDLE_DIR/config/rl_model/$name.onnx" | awk '{print $1}')"
+      [ ! -f "$BUNDLE_DIR/config/rl_model/$name.yaml" ] || echo "named_policy_${name}_sidecar_sha256=$(sha256sum "$BUNDLE_DIR/config/rl_model/$name.yaml" | awk '{print $1}')"
     done
     # Every sibling that ships with the config (e.g. the measured native profile).
     for f in "$BUNDLE_DIR/config/hardware"/*; do

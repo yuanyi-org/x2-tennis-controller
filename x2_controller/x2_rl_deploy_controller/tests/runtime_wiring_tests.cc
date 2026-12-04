@@ -24,14 +24,7 @@
 //      host's ENGAGE verdict,
 //  10. the vendor runner and adaptor registration names the vendor family's own runner id, so the
 //      registered runner and the manager ownership request cannot carry different ids,
-//  11. the D5 row-selection timing starts after the plan-window bundle fill and stops immediately
-//      after the one SelectRow call, so `timing_select_us` never reports the bundle copy,
-//  12. the a+9 root-velocity path is closed end to end in the sources: the console key installs
-//      the lane selection and queues the preparation, the backend dispatches it before the
-//      keyframe entry and refuses two selections, the lane installs the engagement before the
-//      episode starts, the tuned values travel from the configuration into the runtime config, and
-//      the armed direction reaches the owner runtime only from the owner-side control path,
-//  13. the tennis engage path consults its family host, builds the ball-readiness fact from the
+//  11. the tennis engage path consults its family host, builds the ball-readiness fact from the
 //      provider's readiness flag only (no age, no stamp, no `Latest()` read), and reaches the
 //      manager under its own runner id and `ActivePolicy::TENNIS`, so the evidence never names
 //      the standing policy while the tennis policy runs.
@@ -214,115 +207,6 @@ int CountOccurrences(const std::string &text, const std::string &needle)
     ++count;
   }
   return count;
-}
-
-// ---------------------------------------------------------------------------------------
-// a+9 root-velocity guidance: the production chain, source-text only.
-//
-// The controller cannot be built or run in a ROS-free lane, and the D5 lane cannot start without
-// the external closure, so the calls are proven here the same way checks 9 and 10 prove the
-// vendor engage path: the text says the call is written, not that a robot executes it.  The owner
-// half of the chain (installed before the episode, first request carries the configured tuning) is
-// proven behaviourally by x2_diffusion_runtime_tests.
-// ---------------------------------------------------------------------------------------
-void CheckVelocityGuidanceWiring(const std::string &dir)
-{
-  const std::string host = ReadFile(dir + "/src/hardware_diffusion_host.cc");
-  const std::string console = ReadFile(dir + "/src/hardware_console.cc");
-  const std::string lane = ReadFile(dir + "/src/diffusion_controller_lane.cc");
-  const std::string reference = ReadFile(dir + "/src/diffusion_controller_lane_reference.cc");
-  const std::string backend = ReadFile(dir + "/src/diffusion_lane_backend.cc");
-  const std::string adoption = ReadFile(dir + "/src/hardware_adoption.cc");
-  if (host.empty() || console.empty() || lane.empty() || reference.empty() || backend.empty() ||
-      adoption.empty()) {
-    std::fprintf(stderr, "FAIL: a D5 lane or host source is missing or empty\n");
-    ++g_failures;
-    return;
-  }
-
-  // The console key arms nothing on its own: it installs the lane selection and queues the one
-  // lifecycle request the owner thread services, exactly like the a+8 commit.
-  const std::string request = StripLineComments(
-      FunctionBody(host, "void HardwareRuntime::RequestVelocityGuidance()"));
-  CHECK(!request.empty());
-  CheckOrder(request, "ConfigureVelocityGuidance(", "PREPARE_BOOTSTRAP",
-             "a+9 must install the lane selection before it queues the preparation");
-  CheckContains(request, "CloseVelocityGuidanceConsole(",
-                "a refused a+9 installation clears the console arm");
-  CheckContains(request, "zero_fill_history",
-                "a+9 refuses a launch whose history is not the zero-filled start");
-
-  // Every other path that ends the engagement drops the selection.
-  const std::string unguided = StripLineComments(
-      FunctionBody(host, "void HardwareRuntime::RequestDiffusionBootstrap()"));
-  CheckContains(unguided, "ClearVelocitySelection(", "a+7 drops a leftover velocity selection");
-  const std::string invalidate = StripLineComments(
-      FunctionBody(host, "void HardwareRuntime::InvalidateDiffusionCommands()"));
-  CheckContains(invalidate, "CloseVelocityGuidanceConsole(",
-                "a stop or switch closes the a+9 console");
-
-  // The owner-side control path is the only writer of the owner runtime's direction.
-  const std::string service = StripLineComments(
-      FunctionBody(host, "void HardwareRuntime::ServiceDiffusionStartupRequest()"));
-  CheckContains(service, "ForwardVelocityGuidanceDirection();",
-                "the owner-side control path forwards the armed direction");
-  const std::string forward = StripLineComments(
-      FunctionBody(host, "void HardwareRuntime::ForwardVelocityGuidanceDirection()"));
-  CheckContains(forward, "SetVelocityGuidanceDirection(",
-                "the owner-side path hands the direction to the lane");
-  CheckContains(forward, "diffusion_lane_->SetVelocityGuidanceDirection(",
-                "the owner-side path calls the lane entry");
-  CheckContains(forward, "velocity_guidance_direction_.load(",
-                "the forwarded value is the console's own atomic");
-  // The manifest writer also runs on the console thread, so it formats the owner thread's cached
-  // evidence instead of calling into the owner runtime.
-  const std::string manifest = StripLineComments(
-      FunctionBody(host, "void HardwareRuntime::PublishVelocityGuidanceManifest()"));
-  CHECK(!manifest.empty());
-  CheckContains(manifest, "velocity_guidance_evidence_;",
-                "the manifest formats the owner thread's cached evidence");
-  CheckAbsent(manifest, "velocity_guidance_evidence()",
-              "the manifest never reads the owner runtime");
-  CheckContains(FunctionBody(console, "void HardwareRuntime::HandleKey(char key)"),
-                "VelocityGuidanceConsoleRoute::ARM_SET_DIRECTION",
-                "'a' opens the arm window as well as setting the left goal");
-
-  // The lane installs the engagement BEFORE the episode starts, so the first planner request of
-  // the episode is a velocity request.
-  const std::string bootstrap = StripLineComments(FunctionBody(
-      reference, "bool DiffusionControllerLane::BeginVelocityBootstrap("));
-  CHECK(!bootstrap.empty());
-  CheckOrder(bootstrap, "owner.BeginVelocityGuidance(", "BeginBootstrapEpisode(",
-             "the velocity engagement must be installed before the episode starts");
-
-  // One episode mode, chosen velocity first; two selections are refused, never preferred.
-  const std::string dispatch = StripLineComments(FunctionBody(backend, "bool BeginEpisodeBootstrap("));
-  CHECK(!dispatch.empty());
-  CheckContains(dispatch, "both a keyframe and a root-velocity selection",
-                "the backend refuses two selections");
-  CheckOrder(dispatch, "lane.BeginVelocityBootstrap(", "lane.BeginGuidedBootstrap(",
-             "the velocity entry is dispatched before the keyframe entry");
-  CheckOrder(dispatch, "lane.BeginGuidedBootstrap(", "lane.BeginBootstrap(",
-             "the unguided entry is the last fallback");
-
-  // The configured tuning reaches the runtime config the samplers read.
-  const std::string start = StripLineComments(FunctionBody(lane, "bool DiffusionControllerLane::Start("));
-  CHECK(!start.empty());
-  for (const char *field : {"velocity_guidance_speed_mps", "velocity_guidance_strength",
-                            "velocity_guidance_first_row", "velocity_guidance_last_row",
-                            "velocity_guidance_gradient_clip_norm"}) {
-    CheckContains(start, std::string("runtime_config.") + field + " = config_." + field,
-                  "the lane copies the configured velocity tuning into the runtime config");
-  }
-
-  // Both measured-state branches of the adoption fill the same five lane fields.
-  const std::string fill = StripLineComments(FunctionBody(adoption, "void ApplyVelocityGuidanceLaneConfig("));
-  CHECK(!fill.empty());
-  for (const char *field : {"speed_mps", "strength", "gradient_clip_norm", "first_row", "last_row"}) {
-    CheckContains(fill, std::string("cfg.velocity_guidance.") + field,
-                  "the adoption copies every configured velocity field");
-  }
-  CHECK(CountOccurrences(adoption, "ApplyVelocityGuidanceLaneConfig(cfg_, &lane_config);") == 2);
 }
 
 }  // namespace
@@ -517,7 +401,7 @@ int main(int argc, char **argv)
       CHECK(CountOccurrences(stripped, "PublishDamping();\n      if (latch_snapshot_pending) EmitReceiveDiagnostics(latch_snapshot,") == 2);
       // The latch-block write is the last one and it follows the stop commands.  (The first
       // occurrence is the loop-gap branch, which runs before the stop block.)
-      const size_t stop       = stripped.find("InvalidateDiffusionCommands();");
+      const size_t stop       = stripped.find("mode_ = Mode::LATCHED_DAMPING;");
       const size_t last_write = stripped.rfind("EmitReceiveDiagnostics(latch_snapshot");
       if (stop == kNpos || last_write == kNpos || !(stop < last_write)) {
         std::fprintf(stderr,
@@ -726,48 +610,6 @@ int main(int argc, char **argv)
                "the family keys are offered before the remaining arm keys");
   }
 
-  // -------------------------------------------------- row-selection timing window ------------
-  // The D5 owner reports `timing_select_us` as the row-search cost.  Plan R5c moved the
-  // plan-window bundle fill into the same statement window, so the field also reported the
-  // 21-field member copy.  The clock is now read between the fill and the one SelectRow call.
-  // This is a source-text gate: the fill and the row math are microseconds of the same tick, so
-  // no bounded test can separate them by measurement.  The D5 runtime suites prove the selection
-  // itself still works; this gate proves what the clock covers.
-  {
-    const std::string d5 = ReadFile(dir + "/src/diffusion_runtime.cc");
-    CHECK(!d5.empty());
-    if (!d5.empty()) {
-      CHECK(CountOccurrences(d5, "FillPlanWindowState(&window);") == 1);
-      CHECK(CountOccurrences(d5, "row = SelectRow(window, current_state, control_tick, &trace);") == 1);
-      CheckOrder(d5, "FillPlanWindowState(&window);",
-                 "const auto select_begin = std::chrono::steady_clock::now();",
-                 "the plan-window bundle fill must run before the selection clock starts");
-      CheckOrder(d5, "const auto select_begin = std::chrono::steady_clock::now();",
-                 "row = SelectRow(window, current_state, control_tick, &trace);",
-                 "the selection clock must be read before the row search it times");
-      CheckOrder(d5, "row = SelectRow(window, current_state, control_tick, &trace);",
-                 "timing_select_us = D5ElapsedUs(select_begin);",
-                 "the selection clock must stop immediately after the row search");
-      // The combined call that used to hold both is gone: with it the clock wrapped the fill.
-      CHECK(d5.find("SelectRowForTick") == kNpos);
-      // The fill itself must read no clock: it is flat (no nested braces), so its body ends at the
-      // first two-space closing brace after the signature.
-      const size_t fill_start = d5.find("void FillPlanWindowState(PlanWindowState* state)");
-      CHECK(fill_start != kNpos);
-      if (fill_start != kNpos) {
-        const size_t fill_end = d5.find("\n  }\n", fill_start);
-        CHECK(fill_end != kNpos);
-        if (fill_end != kNpos) {
-          const std::string fill = d5.substr(fill_start, fill_end - fill_start);
-          CHECK(fill.find("steady_clock::now") == kNpos);
-          CHECK(fill.find("D5ElapsedUs") == kNpos);
-          CheckContains(fill, "state->has_accepted = has_accepted;",
-                        "the fill copies the accepted-plan fact the row math reads");
-        }
-      }
-    }
-  }
-
   // -------------------------------------------------- vendor runner id source ---------------
   // Plan R7 trap: the vendor family's policy-manager runner id is written once, in the family's
   // own file.  ConfigurePolicyManager must read it through the family host; a second "vendor"
@@ -795,8 +637,6 @@ int main(int argc, char **argv)
                   "the non-host policy label comes from the one label function");
     CHECK(header.find("return \"standing\"") == kNpos);
     CHECK(header.find("return \"tracking\"") == kNpos);
-    CHECK(header.find("return \"vae_tracking\"") == kNpos);
-    CHECK(header.find("return \"diffusion_tracking\"") == kNpos);
     CHECK(runtime.find("AssembleObservation") == kNpos);
     CHECK(runtime.find("trace.policy") == kNpos);
   }
@@ -835,8 +675,6 @@ int main(int argc, char **argv)
     CheckContains(target, "tests/evidence_event_tests.cc", "the evidence test source is wired");
     CheckContains(target, "src/evidence_log.cc", "the evidence test links the evidence log");
   }
-
-  CheckVelocityGuidanceWiring(dir);
 
   if (g_failures == 0) {
     std::printf("runtime_wiring_tests: all checks passed\n");

@@ -1,7 +1,7 @@
 // One owner for the test-only assertion helpers and the counters they increment.
 //
 // Every test executable links its own copy of the counters below, so a suite that splits its
-// translation units (the diffusion runtime suite, the hardware logic suite) still reports one
+// translation units (the runner suite, the hardware logic suite) still reports one
 // total.  The names are the spellings the suites already print; each name below is the same
 // variable, so `failures` and `g_failures` cannot drift apart.  A test file names the spelling
 // it uses with a `using x2_test::<name>;` declaration.

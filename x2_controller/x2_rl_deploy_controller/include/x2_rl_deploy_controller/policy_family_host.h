@@ -28,9 +28,7 @@
 // Registration: `src/policy_family_registry.cc` holds the one table that maps a family id to
 // its host.  A family with no host returns nullptr and the runtime keeps its existing
 // hand-written path for it, so a family migrates one file at a time.  VENDOR_TRACKING,
-// TRACKING, STANDING, FLOW_TRACKING, JOINT_POSE_TRACKING and TENNIS are registered;
-// VAE_TRACKING and DIFFUSION_TRACKING are still on the hand-written path by design (see the
-// header of `src/policy_family_registry.cc` for why).
+// TRACKING, STANDING, JOINT_POSE_TRACKING and TENNIS are registered.
 // ---------------------------------------------------------------------------------------
 
 /// The names one family contributes to the host's records.  They are string literals, so a
@@ -97,10 +95,9 @@ struct PolicyFamilyEngageFacts
   /// The caller owns the storage; it is read only when `latched` is true.
   const char *latch_reason{nullptr};
   /// The policy that owns command output, as the numeric `ActivePolicy` value (0 standing,
-  /// 1 tracking, 2 vendor, 3 vae, 4 diffusion, 5 flow, 6 joint pose, 7 tennis).  This is the
-  /// convention `runtime_policy_logic.h` already uses, and `hardware_runtime.h` static_asserts
-  /// that it equals `PolicyFamilyId`, so a family compares it against its own enumerators.  It
-  /// decides the mid-RL refusals; a family that has none ignores it.
+  /// 1 tracking, 2 vendor, 6 joint pose, 7 tennis).  `hardware_runtime.h` static_asserts that it
+  /// equals `PolicyFamilyId`, so a family compares it against its own enumerators.  It decides the
+  /// mid-RL refusals; a family that has none ignores it.
   int active_policy{0};
   /// True once the ball source has accepted at least one valid estimate, i.e.
   /// `BallSource::HasValue()`.  It is a readiness flag only: the estimate is reused

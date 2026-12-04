@@ -1,6 +1,6 @@
 // HardwareRuntime: the evidence records the control loop writes.
 //
-// The per-sample record and the root-state record.
+// The per-sample record and the ball-estimate record.
 //
 // This is a partial-class split: every hardware_*.cc file in this package defines members of
 // the one class declared in hardware_runtime.h.
@@ -55,8 +55,8 @@ void HardwareRuntime::RecordSample(long long worst_sensor_age_us)
   EvidenceSample sample;
   sample.t_wall = this->now().seconds();
   sample.t_mono = static_cast<double>(NowUs() - start_mono_us_) / 1e6;
-  // The policy manager tick is the counter the D5 lanes stamp into their trace, so recording it
-  // here is what lets a reader join this row to a trace record without guessing an offset.
+  // The policy manager tick is the counter the inference loop stamps every tick, so recording it
+  // here is what lets a reader join this row to a tick without guessing an offset.
   sample.control_tick = static_cast<long long>(policy_manager_tick_.load(std::memory_order_acquire));
   sample.state  = static_cast<int>(mode_.load());
   sample.sensor_age_us = worst_sensor_age_us;
@@ -163,70 +163,6 @@ void HardwareRuntime::RecordSample(long long worst_sensor_age_us)
     }
   }
   evidence_.PushSample(sample);
-}
-
-void HardwareRuntime::RecordRootStateEvidence()
-{
-  // Evidence: the measured root state plus its real provenance, or the provider's refusal
-  // reason.  The event line is written once per second (the CSV ring holds control-tick rows, so
-  // adding columns there would change the schema for one low-rate source).
-  x2::d5::HardwareRootState state;
-  std::string reason;
-  if (root_state_provider_->Latest(&state, &reason)) {
-    // The pelvis IMU acceleration and the relative-height state are reported with the measured
-    // root state, so an observe-only run exposes the sensor convention (a specific force at rest
-    // has a norm near 9.81 m/s^2; a gravity-compensated stream does not) and the height
-    // convention (a relative origin, established only by an explicit reset).  Neither value is
-    // inferred; both are measurements or their propagated state.
-    double accel[3] = {0.0, 0.0, 0.0};
-    bool have_accel = false;
-    {
-      // Narrow copy: only the pelvis IMU stream, never all six, and no lock held afterwards.
-      const SensorImu imu = CopyTorsoImu();
-      if (imu.has) {
-        have_accel = true;
-        accel[0] = imu.accel[0];
-        accel[1] = imu.accel[1];
-        accel[2] = imu.accel[2];
-      }
-    }
-    const double accel_norm =
-        have_accel ? std::sqrt(accel[0] * accel[0] + accel[1] * accel[1] + accel[2] * accel[2]) : 0.0;
-    bool height_origin = false;
-    double relative_height_m = 0.0;
-    {
-      std::lock_guard<std::mutex> lock(hardware_state_mutex_);
-      height_origin = hardware_world_state_.relative_origin_established();
-      if (height_origin) relative_height_m = hardware_world_state_.relative_height_m();
-    }
-    char line[640];
-    std::snprintf(line, sizeof(line),
-                  "x=%.3f y=%.3f vx=%.3f vy=%.3f yaw_rad=%.4f ready=%d sigma_x=%.4f "
-                  "sigma_vy=%.4f sample_seq=%llu sensor_age_ms=%.1f sensor_stamp_ns=%lld "
-                  "capture_mono_us=%lld accel_m_s2=(%.2f,%.2f,%.2f) accel_norm=%.2f "
-                  "height_origin=%d rel_height_m=%.4f",
-                  state.x, state.y, state.vx, state.vy, state.yaw_rad, state.ready ? 1 : 0,
-                  state.sigma_x, state.sigma_vy,
-                  static_cast<unsigned long long>(state.sample_seq),
-                  static_cast<double>(state.sensor_age_us) / 1000.0,
-                  static_cast<long long>(state.sensor_stamp_ns),
-                  static_cast<long long>(state.capture_mono_us),
-                  have_accel ? accel[0] : 0.0, have_accel ? accel[1] : 0.0,
-                  have_accel ? accel[2] : 0.0, accel_norm, height_origin ? 1 : 0,
-                  relative_height_m);
-    evidence_.Event("root_state", line);
-    return;
-  }
-  const auto stats = root_state_provider_->stats();
-  evidence_.Event("root_state_unavailable",
-                  reason + " (received=" + std::to_string(stats.received) +
-                      " stale=" + std::to_string(stats.rejected_stale) +
-                      " delayed=" + std::to_string(stats.rejected_delayed) +
-                      " future=" + std::to_string(stats.rejected_future) +
-                      " nonfinite=" + std::to_string(stats.rejected_nonfinite) +
-                      " duplicate=" + std::to_string(stats.rejected_duplicate) +
-                      " missing=" + std::to_string(stats.rejected_missing) +
-                      " ready_stale=" + std::to_string(stats.rejected_ready_stale) + ")");
 }
 
 namespace
@@ -363,14 +299,9 @@ void HardwareRuntime::RecordBallObservationEvidence()
 void HardwareRuntime::RecordBoundedEvidence(long long now_us)
 {
   // One call site for the low-rate evidence records, so the control loop stays one statement.
-  // Both are evidence only and both are gated on a declaration: the measured root state on
-  // `hardware.root_state`, the ball estimate on `hardware.ball_observation` or on a loaded standing
-  // export that ends with a ball term (either tennis layout).  A launch with neither writes no new
-  // evidence line.
-  if (root_state_provider_ != nullptr && now_us - root_state_evidence_us_ >= 1000000) {
-    root_state_evidence_us_ = now_us;
-    RecordRootStateEvidence();
-  }
+  // The ball estimate is gated on a declaration: on `hardware.ball_observation` or on a loaded
+  // standing export that ends with a ball term (either tennis layout).  A launch with neither
+  // writes no new evidence line.
   if ((ball_provider_ != nullptr || VelocityObservationDeclaresBallTerm(metadata_)) &&
       now_us - ball_evidence_us_ >= 1000000) {
     ball_evidence_us_ = now_us;

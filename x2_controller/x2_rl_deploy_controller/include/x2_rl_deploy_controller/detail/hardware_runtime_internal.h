@@ -13,10 +13,8 @@
 #include "x2_rl_deploy_controller/joint_command_pipeline.h"
 #include "x2_rl_deploy_controller/ort_value_guard.h"
 #include "x2_rl_deploy_controller/policy_adapter.h"
-#include "x2_rl_deploy_controller/policy_engine.h"
 #include "x2_rl_deploy_controller/policy_observation_adapter.h"
 #include "x2_rl_deploy_controller/receive_diagnostics.h"
-#include "x2_rl_deploy_controller/vae_tracking_adapter.h"
 
 #include <onnxruntime_cxx_api.h>
 
@@ -30,7 +28,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 namespace x2::detail
@@ -83,103 +80,11 @@ inline double TiltFromQuat(double qw, double qx, double qy, double qz)
   return std::acos(std::clamp(r33, -1.0F, 1.0F)) * (180.0 / 3.14159265358979323846);
 }
 
-/// True when a tensor is float32, bounded in shape, and free of non-finite values. Used by
-/// the VAE lane, which reads two graphs whose outputs are mapped straight into Eigen vectors.
-inline bool TensorFiniteAndFloat(const Ort::Value &value)
-{
-  if (!value.IsTensor()) return false;
-  const auto info = value.GetTensorTypeAndShapeInfo();
-  if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) return false;
-  size_t count = 1;
-  for (int64_t dim : info.GetShape()) {
-    if (dim < 0 || static_cast<uint64_t>(dim) > 1000000ULL) return false;
-    count *= static_cast<size_t>(dim);
-  }
-  const float *data = value.GetTensorData<float>();
-  for (size_t i = 0; i < count; ++i) {
-    if (!std::isfinite(data[i])) return false;
-  }
-  return true;
-}
-
 inline long long SteadyUs()
 {
   return std::chrono::duration_cast<std::chrono::microseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
-}
-
-/// Bounded retry interval of the hardware-state actions (the standing handover and the
-/// preparation cancel).  An attempt is due at most this often, so a stuck action stays visible and
-/// is re-tried within a small fraction of the 100 ms action watchdog.
-inline constexpr long long kHardwareStateLossRetryUs = 20000;
-
-/// Default planner-worker executable: the sibling binary of THIS controller, resolved from the
-/// running image rather than the launch directory.  The D5 lane refuses to start without an
-/// executable, and an explicit worker_executable in the D5 lane block (sim.diffusion or
-/// hardware.diffusion) overrides this default.
-inline std::string DefaultPlannerWorkerExecutable()
-{
-  char buffer[4096];
-  const ssize_t length = ::readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
-  if (length <= 0) return "x2_diffusion_planner_worker";
-  const std::string self(buffer, static_cast<size_t>(length));
-  const auto slash = self.find_last_of('/');
-  if (slash == std::string::npos) return "x2_diffusion_planner_worker";
-  return self.substr(0, slash + 1) + "x2_diffusion_planner_worker";
-}
-
-/// Default private worker channel: a per-process unix-socket path, so two controller runs on
-/// one host can never share a channel.  The path stays under /tmp (short enough for sun_path).
-inline std::string DefaultPlannerChannelPath()
-{
-  return "/tmp/x2_d5_worker_" + std::to_string(static_cast<long long>(::getpid())) + ".sock";
-}
-
-/// The pre-RL JOINT_DEFAULT preparation must hold the bundle's nominal pose: a bundle whose
-/// nominal pose differs would start the policy from a pose it was never trained on.  Shared by
-/// the VAE and D5 lanes so there is one spelling of this comparison.
-inline bool JointDefaultPoseMatches(const PolicyMetadata &standing_metadata,
-                                    const JointCommandPipeline::Params &standing_params,
-                                    const VaeDeploymentContract &contract, const char *label,
-                                    std::string *error)
-{
-  const std::vector<std::string> &bundle_joints = contract.joint_names;
-  const std::vector<float> &bundle_defaults = contract.default_joint_position;
-  if (bundle_joints.size() != standing_metadata.joint_names.size() ||
-      bundle_defaults.size() != bundle_joints.size()) {
-    if (error) *error = std::string(label) + " joint order/pose width does not match the standing policy metadata";
-    return false;
-  }
-  // The pose the pre-RL JOINT_DEFAULT preparation actually holds: the measured native
-  // JOINT_DEFAULT pose when the config selects it, otherwise the standing policy's exported
-  // default pose. Either way it is indexed by the standing policy's joint order.
-  const bool native_pose =
-      standing_params.jd_pose.size() == static_cast<Eigen::Index>(standing_metadata.joint_names.size());
-  for (size_t i = 0; i < bundle_joints.size(); ++i) {
-    const auto it = std::find(standing_metadata.joint_names.begin(), standing_metadata.joint_names.end(),
-                              bundle_joints[i]);
-    if (it == standing_metadata.joint_names.end()) {
-      if (error) *error = std::string(label) + " joint '" + bundle_joints[i] + "' is not in the standing policy's joint order";
-      return false;
-    }
-    const size_t index = static_cast<size_t>(it - standing_metadata.joint_names.begin());
-    const double prepared = native_pose ? standing_params.jd_pose[static_cast<Eigen::Index>(index)]
-                                        : standing_metadata.default_joint_pos[index];
-    const double bundle = static_cast<double>(bundle_defaults[i]);
-    // The standing export rounds its metadata pose to three decimals, so a tighter tolerance
-    // would reject the matching pair of real artifacts.
-    if (!std::isfinite(prepared) || !std::isfinite(bundle) || std::abs(prepared - bundle) > 1e-3) {
-      if (error) {
-        *error = std::string(label) + " bundle nominal pose differs from the JOINT_DEFAULT preparation at '" +
-                 bundle_joints[i] + "' (prepared " + std::to_string(prepared) + ", bundle " +
-                 std::to_string(bundle) + "); the bundle cannot be engaged from this preparation";
-      }
-      return false;
-    }
-  }
-  if (error) error->clear();
-  return true;
 }
 
 class RuntimeObservationAdapter final : public PolicyObservationAdapter
@@ -211,99 +116,20 @@ class RuntimeObservationAdapter final : public PolicyObservationAdapter
   std::string name_;
 };
 
-class VaeOrtPolicyEngine final : public PolicyEngine
+/// One measured sensor snapshot, shaped for the JOINT_DEFAULT runner's value vector.  It carries
+/// the same board values the observation builder already copied; no graph reads it directly.
+struct SensorSnapshot
 {
- public:
-  VaeOrtPolicyEngine(Ort::Session* encoder, Ort::Session* decoder,
-                     VaeDeploymentContract contract)
-  : encoder_(encoder), decoder_(decoder), contract_(std::move(contract))
-  {
-  }
-
-  bool Prepare(std::string* error) override
-  {
-    if (encoder_ == nullptr || decoder_ == nullptr) {
-      if (error != nullptr) *error = "VAE ONNX sessions are null";
-      return false;
-    }
-    if (error != nullptr) error->clear();
-    return true;
-  }
-
-  bool Run(const EngineInput& input, EngineOutput* output, std::string* error) override
-  {
-    if (output == nullptr || encoder_ == nullptr || decoder_ == nullptr) {
-      if (error != nullptr) *error = "VAE engine input or sessions are invalid";
-      return false;
-    }
-    const std::size_t reference_width = static_cast<std::size_t>(contract_.reference_dim);
-    const std::size_t conditioning_width = static_cast<std::size_t>(contract_.conditioning_dim);
-    const std::size_t latent_width = static_cast<std::size_t>(contract_.latent_dim);
-    const std::size_t action_width = static_cast<std::size_t>(contract_.action_dim);
-    if (input.reference.size() != reference_width || input.conditioning.size() != conditioning_width) {
-      if (error != nullptr) *error = "VAE engine input widths do not match the bundle contract";
-      return false;
-    }
-    try {
-      const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-      const std::vector<int64_t> reference_shape{1, static_cast<int64_t>(reference_width)};
-      Ort::Value reference = Ort::Value::CreateTensor<float>(
-          memory, const_cast<float*>(input.reference.data()), input.reference.size(),
-          reference_shape.data(), reference_shape.size());
-      const char* encoder_inputs[] = {"reference"};
-      const char* encoder_outputs[] = {"latent"};
-      auto latent_values = encoder_->Run(Ort::RunOptions{nullptr}, encoder_inputs, &reference, 1,
-                                         encoder_outputs, 1);
-      std::string tensor_error;
-      if (latent_values.size() != 1 ||
-          !ValidateActualFloatTensor(latent_values[0], {1, static_cast<int64_t>(latent_width)},
-                                     "VAE latent", &tensor_error) ||
-          !TensorFiniteAndFloat(latent_values[0])) {
-        if (error != nullptr) *error = tensor_error.empty() ? "VAE encoder returned an invalid latent" : tensor_error;
-        return false;
-      }
-      const float* latent_data = latent_values[0].GetTensorData<float>();
-      std::vector<float> latent(latent_data, latent_data + latent_width);
-      const std::vector<int64_t> conditioning_shape{1, static_cast<int64_t>(conditioning_width)};
-      const std::vector<int64_t> latent_shape{1, static_cast<int64_t>(latent_width)};
-      std::array<Ort::Value, 2> decoder_inputs = {
-          Ort::Value::CreateTensor<float>(memory, const_cast<float*>(input.conditioning.data()),
-                                          input.conditioning.size(), conditioning_shape.data(),
-                                          conditioning_shape.size()),
-          Ort::Value::CreateTensor<float>(memory, latent.data(), latent.size(), latent_shape.data(),
-                                          latent_shape.size())};
-      const char* decoder_names[] = {"conditioning", "latent"};
-      const char* action_names[] = {"actions"};
-      auto action_values = decoder_->Run(Ort::RunOptions{nullptr}, decoder_names, decoder_inputs.data(),
-                                         decoder_inputs.size(), action_names, 1);
-      if (action_values.size() != 1 ||
-          !ValidateActualFloatTensor(action_values[0], {1, static_cast<int64_t>(action_width)},
-                                     "VAE actions", &tensor_error) ||
-          !TensorFiniteAndFloat(action_values[0])) {
-        if (error != nullptr) *error = tensor_error.empty() ? "VAE decoder returned an invalid action" : tensor_error;
-        return false;
-      }
-      const float* action_data = action_values[0].GetTensorData<float>();
-      output->action.assign(action_data, action_data + action_width);
-      output->step_token = input.step_token;
-      if (error != nullptr) error->clear();
-      return true;
-    } catch (const Ort::Exception& exception) {
-      if (error != nullptr) *error = std::string("VAE ONNX inference failed: ") + exception.what();
-      return false;
-    } catch (const std::exception& exception) {
-      if (error != nullptr) *error = std::string("VAE engine failed: ") + exception.what();
-      return false;
-    }
-  }
-
- private:
-  Ort::Session* encoder_{nullptr};
-  Ort::Session* decoder_{nullptr};
-  VaeDeploymentContract contract_;
+  Eigen::Vector3f projected_gravity{Eigen::Vector3f::Zero()};
+  Eigen::Vector3f gyro{Eigen::Vector3f::Zero()};
+  Eigen::VectorXf joint_position{0, 1};
+  Eigen::VectorXf joint_velocity{0, 1};
+  Eigen::Quaternionf pelvis_quat_w{Eigen::Quaternionf::Identity()};
+  Eigen::Quaternionf torso_quat_w{Eigen::Quaternionf::Identity()};
+  Eigen::Vector3f waist_ypr{Eigen::Vector3f::Zero()};
 };
 
-inline std::vector<double> EncodeSensorSnapshot(const VaeSensorSnapshot& sensor)
+inline std::vector<double> EncodeSensorSnapshot(const SensorSnapshot& sensor)
 {
   std::vector<double> values;
   values.reserve(17 + static_cast<std::size_t>(sensor.joint_position.size()) * 2U);
@@ -323,39 +149,5 @@ inline std::vector<double> EncodeSensorSnapshot(const VaeSensorSnapshot& sensor)
   return values;
 }
 
-inline bool DecodeSensorSnapshot(const std::vector<double>& values, std::size_t joint_count,
-                                 VaeSensorSnapshot* sensor, std::string* error)
-{
-  const std::size_t expected = 17U + joint_count * 2U;
-  if (sensor == nullptr || values.size() != expected) {
-    if (error != nullptr) *error = "manager sensor payload width does not match the runner contract";
-    return false;
-  }
-  for (double value : values) {
-    if (!std::isfinite(value)) {
-      if (error != nullptr) *error = "manager sensor payload contains a non-finite value";
-      return false;
-    }
-  }
-  std::size_t index = 0;
-  sensor->projected_gravity = Eigen::Vector3f::Zero();
-  sensor->gyro = Eigen::Vector3f::Zero();
-  sensor->joint_position = Eigen::VectorXf::Zero(static_cast<Eigen::Index>(joint_count));
-  sensor->joint_velocity = Eigen::VectorXf::Zero(static_cast<Eigen::Index>(joint_count));
-  sensor->waist_ypr = Eigen::Vector3f::Zero();
-  for (int i = 0; i < 3; ++i) sensor->projected_gravity(i) = static_cast<float>(values[index++]);
-  for (int i = 0; i < 3; ++i) sensor->gyro(i) = static_cast<float>(values[index++]);
-  for (std::size_t i = 0; i < joint_count; ++i) sensor->joint_position(static_cast<Eigen::Index>(i)) = static_cast<float>(values[index++]);
-  for (std::size_t i = 0; i < joint_count; ++i) sensor->joint_velocity(static_cast<Eigen::Index>(i)) = static_cast<float>(values[index++]);
-  sensor->pelvis_quat_w = Eigen::Quaternionf(static_cast<float>(values[index]), static_cast<float>(values[index + 1]),
-                                               static_cast<float>(values[index + 2]), static_cast<float>(values[index + 3]));
-  index += 4;
-  sensor->torso_quat_w = Eigen::Quaternionf(static_cast<float>(values[index]), static_cast<float>(values[index + 1]),
-                                             static_cast<float>(values[index + 2]), static_cast<float>(values[index + 3]));
-  index += 4;
-  for (int i = 0; i < 3; ++i) sensor->waist_ypr(i) = static_cast<float>(values[index++]);
-  if (error != nullptr) error->clear();
-  return true;
-}
 
 }  // namespace x2::detail

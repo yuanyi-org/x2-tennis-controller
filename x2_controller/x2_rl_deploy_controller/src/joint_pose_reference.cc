@@ -3,7 +3,7 @@
 // The six-channel root decoding follows mjlab
 // `tasks/tracking/joint_pose/evaluate.py::rot6d_matrix`: the packed columns are z-scored, so they
 // are neither orthogonal nor unit length, and Gram-Schmidt restores a rotation.  The matrix to
-// quaternion branch is a copy of the file-local helper in `diffusion_numerics.cc` (positive-w
+// quaternion branch is a copy of the frozen file-local helper the plan lanes used (positive-w
 // convention), which is frozen for this lane.
 
 #include "x2_rl_deploy_controller/joint_pose_reference.h"
@@ -35,7 +35,7 @@ double YawOf(const Eigen::Quaterniond &quat)
                     1.0 - 2.0 * (quat.y() * quat.y() + quat.z() * quat.z()));
 }
 
-/// Copy of `diffusion_numerics.cc::MatrixToQuaternion`: stable branch selection with the
+/// Stable branch selection with the
 /// positive-w scalar convention used by mjlab state.py.  `matrix` is row-major.
 Eigen::Quaterniond QuaternionFromMatrix(const double matrix[9])
 {

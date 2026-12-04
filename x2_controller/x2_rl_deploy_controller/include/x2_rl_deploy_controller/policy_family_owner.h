@@ -21,23 +21,19 @@
 // `active_policy_name` and can differ from its owner name, so the two are separate strings.
 // ---------------------------------------------------------------------------------------
 
-/// The policy families the host can run.  The enumerators up to DIFFUSION_TRACKING are numbered
-/// exactly like `HardwareRuntime::ActivePolicy` in hardware_runtime.h, so the runtime converts
-/// them with one static_cast under the static_asserts in that header.  FLOW_TRACKING,
-/// JOINT_POSE_TRACKING and TENNIS extend the sequence with their own ids and have matching
-/// `ActivePolicy` values there.  This mirrors the numeric convention `runtime_policy_logic.h`
-/// already uses for its `active_policy` argument, and it keeps this header free of the ROS header
-/// that owns `ActivePolicy`.
+/// The policy families the host can run.  The enumerators are numbered exactly like
+/// `HardwareRuntime::ActivePolicy` in hardware_runtime.h, so the runtime converts them with one
+/// static_cast under the static_asserts in that header.  The numeric values are part of that
+/// contract: the remaining families keep the ids they had before the three removed families,
+/// so JOINT_POSE_TRACKING stays 6 and TENNIS stays 7.  This keeps the header free of the ROS
+/// header that owns `ActivePolicy`.
 enum class PolicyFamilyId
 {
   STANDING = 0,
   TRACKING = 1,
   VENDOR_TRACKING = 2,
-  VAE_TRACKING = 3,
-  DIFFUSION_TRACKING = 4,
-  FLOW_TRACKING = 5,
   /// The joint-pose family: the reference-free tracker, driven by a recorded or generated
-  /// reference.  It shares no lane with the D5 families.
+  /// reference.
   JOINT_POSE_TRACKING = 6,
   /// The tennis family: the standing velocity policy plus the tennis `ball_pos` term, i.e. the
   /// 105-wide export, with its engagement gated on a first ball estimate.
@@ -57,9 +53,6 @@ inline constexpr char kJointDefault[] = "joint_default";
 inline constexpr char kStandingPolicy[] = "standing";
 inline constexpr char kTracking[] = "tracking";
 inline constexpr char kVendorTracking[] = "vendor";
-inline constexpr char kVaeTracking[] = "vae";
-inline constexpr char kDiffusionTracking[] = "diffusion";
-inline constexpr char kFlowTracking[] = "flow";
 inline constexpr char kJointPoseTracking[] = "joint_pose";
 inline constexpr char kTennis[] = "tennis";
 }  // namespace policy_family_owner
@@ -75,9 +68,6 @@ inline const char *PolicyFamilyOwnerName(PolicyFamilyId family)
     case PolicyFamilyId::STANDING: return policy_family_owner::kStandingPolicy;
     case PolicyFamilyId::TRACKING: return policy_family_owner::kTracking;
     case PolicyFamilyId::VENDOR_TRACKING: return policy_family_owner::kVendorTracking;
-    case PolicyFamilyId::VAE_TRACKING: return policy_family_owner::kVaeTracking;
-    case PolicyFamilyId::DIFFUSION_TRACKING: return policy_family_owner::kDiffusionTracking;
-    case PolicyFamilyId::FLOW_TRACKING: return policy_family_owner::kFlowTracking;
     case PolicyFamilyId::JOINT_POSE_TRACKING: return policy_family_owner::kJointPoseTracking;
     case PolicyFamilyId::TENNIS: return policy_family_owner::kTennis;
   }
@@ -95,9 +85,6 @@ inline const char *PolicyFamilyLabel(PolicyFamilyId family)
     case PolicyFamilyId::STANDING: return "standing";
     case PolicyFamilyId::TRACKING: return "tracking";
     case PolicyFamilyId::VENDOR_TRACKING: return "vendor_tracking";
-    case PolicyFamilyId::VAE_TRACKING: return "vae_tracking";
-    case PolicyFamilyId::DIFFUSION_TRACKING: return "diffusion_tracking";
-    case PolicyFamilyId::FLOW_TRACKING: return "flow_tracking";
     case PolicyFamilyId::JOINT_POSE_TRACKING: return "joint_pose_tracking";
     case PolicyFamilyId::TENNIS: return "tennis";
   }
@@ -114,9 +101,6 @@ inline std::optional<PolicyFamilyId> PolicyFamilyIdFromOwner(std::string_view ow
   if (owner == policy_family_owner::kStandingPolicy) return PolicyFamilyId::STANDING;
   if (owner == policy_family_owner::kTracking) return PolicyFamilyId::TRACKING;
   if (owner == policy_family_owner::kVendorTracking) return PolicyFamilyId::VENDOR_TRACKING;
-  if (owner == policy_family_owner::kVaeTracking) return PolicyFamilyId::VAE_TRACKING;
-  if (owner == policy_family_owner::kDiffusionTracking) return PolicyFamilyId::DIFFUSION_TRACKING;
-  if (owner == policy_family_owner::kFlowTracking) return PolicyFamilyId::FLOW_TRACKING;
   if (owner == policy_family_owner::kJointPoseTracking) return PolicyFamilyId::JOINT_POSE_TRACKING;
   if (owner == policy_family_owner::kTennis) return PolicyFamilyId::TENNIS;
   return std::nullopt;

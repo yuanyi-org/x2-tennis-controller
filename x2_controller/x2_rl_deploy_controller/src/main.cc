@@ -8,7 +8,6 @@
 #include <cstdlib>
 
 #include "x2_rl_deploy_controller/controller_cli.h"
-#include "x2_rl_deploy_controller/diffusion_controller_lane.h"
 #include "x2_rl_deploy_controller/hardware_config.h"
 #include "x2_rl_deploy_controller/hardware_runtime.h"
 #include "x2_rl_deploy_controller/json_util.h"
@@ -35,12 +34,11 @@ void PrintJsonError(const std::string &message)
   std::fprintf(stdout, "{\"ok\":false,\"error\":%s}\n", JsonQuote(message).c_str());
 }
 
-/// Action width of a checked policy: a VAE bundle declares it in the contract, every other
-/// family carries it in the ONNX metadata, where a named action order can make it narrower than
-/// the joint count (the 112-wide tennis export drives 29 of 31 joints).
+/// Action width of a checked policy: every family carries it in the ONNX metadata, where a named
+/// action order can make it narrower than the joint count (the 112-wide tennis export drives 29
+/// of 31 joints).
 size_t LoadedPolicyActionWidth(const LoadedPolicy &loaded){
-  return loaded.spec.family == PolicyFamily::VAE_TRACKING ? loaded.vae.contract.action_dim
-                                                          : static_cast<size_t>(PolicyActionWidth(loaded.metadata));
+  return static_cast<size_t>(PolicyActionWidth(loaded.metadata));
 }
 
 int RunList(const ControllerCliOptions &options)
@@ -68,11 +66,8 @@ int RunList(const ControllerCliOptions &options)
     std::fprintf(stdout, "{\"ok\":true,\"store\":%s,\"validation\":\"filename-sidecar-availability-only\",\"policies\":[", JsonQuote(store).c_str());
     for (size_t i = 0; i < entries.size(); ++i) {
       const auto &entry = entries[i];
-      const std::string members_json = entry.family == PolicyFamily::VAE_TRACKING
-          ? ",\"vae_members\":" + std::to_string(entry.vae_members)
-          : "";
-      std::fprintf(stdout, "%s{\"name\":%s,\"family\":%s%s,\"valid\":%s,\"diagnostic\":%s}",
-                   i ? "," : "", JsonQuote(entry.name).c_str(), JsonQuote(PolicyFamilyName(entry.family)).c_str(), members_json.c_str(),
+      std::fprintf(stdout, "%s{\"name\":%s,\"family\":%s,\"valid\":%s,\"diagnostic\":%s}",
+                   i ? "," : "", JsonQuote(entry.name).c_str(), JsonQuote(PolicyFamilyName(entry.family)).c_str(),
                    entry.valid ? "true" : "false", JsonQuote(entry.diagnostic).c_str());
     }
     std::fprintf(stdout, "]}\n");
@@ -88,28 +83,8 @@ int RunList(const ControllerCliOptions &options)
 /// `--check-config --launch-mode` preflight.  An empty return accepts the requested launch mode;
 /// otherwise the string is the refusal reason.  Both call sites must stay on this one spelling so
 /// the wrapper's preflight can never accept a mode the runtime would then refuse.
-///
-/// The D5 family adds its own rule: the measured-state declaration must agree with the launch
-/// mode.  A `sim.diffusion` snapshot alone is still refused in `--hardware` mode (a simulation
-/// state source can never authorise a hardware launch), and a `hardware.root_state` declaration
-/// alone is refused in `--simulation` mode.
 std::string LaunchModeRefusal(ControllerCliOptions::Mode mode, const PreparedLaunch &prepared)
 {
-  if (PreparedLaunchSelectsDiffusion(&prepared)) {
-    const HardwareConfig &config = prepared.config_load.config;
-    const DiffusionStateSource source = ClassifyDiffusionStateSource(
-        config.sim.configured && config.sim.diffusion.configured &&
-            !config.sim.diffusion.snapshot_path.empty(),
-        config.root_state.configured);
-    if (mode == ControllerCliOptions::Mode::HARDWARE) {
-      const std::string reason = DiffusionLaunchModeRefusal(0, source, config.sim.measured_state_estimator);
-      if (!reason.empty()) return reason;
-    }
-    if (mode == ControllerCliOptions::Mode::SIMULATION) {
-      const std::string reason = DiffusionLaunchModeRefusal(1, source, config.sim.measured_state_estimator);
-      if (!reason.empty()) return reason;
-    }
-  }
   if (mode == ControllerCliOptions::Mode::SIMULATION && !prepared.config_load.config.sim.configured) {
     return "--simulation requires an explicitly simulation-configured launch (config has no sim: block)";
   }
@@ -133,13 +108,6 @@ int RunConfigCheck(const ControllerCliOptions &options)
   if (prepared.standing_override) loaded.push_back(prepared.standing_override.get());
   if (prepared.tracking) loaded.push_back(prepared.tracking.get());
   if (prepared.vendor) loaded.push_back(prepared.vendor.get());
-  // A selected VAE bundle is a checked policy too: --check-config --json must report both graph
-  // contracts, the bundle hashes and the resolved frames, not just the standing policy.
-  if (prepared.vae) loaded.push_back(prepared.vae.get());
-  // The selected D5 bundle keeps its own family payload slot: a flow bundle is reported from
-  // the flow slot and a diffusion bundle from the diffusion slot.
-  if (prepared.diffusion) loaded.push_back(prepared.diffusion.get());
-  if (prepared.flow) loaded.push_back(prepared.flow.get());
   if (prepared.joint_pose) loaded.push_back(prepared.joint_pose.get());
 
   const bool command_ready = prepared.command_ready;
@@ -307,10 +275,9 @@ int main(int argc, char *argv[])
   }
   // Mode eligibility is refused HERE, before rclcpp::init and before any node/thread/publisher
   // is constructed, through the same LaunchModeRefusal predicate the publisher-free
-  // --check-config --launch-mode preflight runs.  HARDWARE refuses the simulation-only
-  // diffusion_tracking family even when the configuration carries a valid sim.diffusion block;
-  // SIMULATION refuses a launch that is not explicitly simulation-configured (no `sim:` block).
-  // --check-config stays publisher-free and --observe-only is unaffected.
+  // --check-config --launch-mode preflight runs.  SIMULATION refuses a launch that is not
+  // explicitly simulation-configured (no `sim:` block).  --check-config stays publisher-free
+  // and --observe-only is unaffected.
   const std::string launch_refusal = LaunchModeRefusal(options.mode, prepared);
   if (!launch_refusal.empty()) {
     std::fprintf(stderr, "startup refused: %s\n", launch_refusal.c_str());

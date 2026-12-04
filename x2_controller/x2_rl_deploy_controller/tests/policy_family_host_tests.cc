@@ -1,6 +1,5 @@
-// Policy-family host seam tests (plan R7: vendor_tracking, tracking, standing, the F3
-// flow_tracking host, the joint-pose host and the tennis host are on the seam; vae_tracking and
-// diffusion_tracking are not, and this file asserts that too).
+// Policy-family host seam tests (plan R7: vendor_tracking, tracking, standing, the joint-pose
+// host and the tennis host are on the seam).
 //
 // ROS-free by construction, which is R7's precondition.  This file includes only the ROS-free
 // interface header, the adapters whose metadata contracts the families apply, and
@@ -20,8 +19,8 @@
 //     depend on which policy owns command output,
 //   * the arm-modified keys, the vendor named-experiment override, the arm gate that precedes
 //     it and the bytes a host does not claim,
-//   * the catalog-family to host-id conversion maps by name, refuses the flow family, and does
-//     not agree with the raw cast the two enumeration orders would allow,
+//   * the catalog-family to host-id conversion maps by name and does not agree with the raw
+//     cast the two enumeration orders would allow,
 //   * each family's policy-manager owner name is the string its registration used before the
 //     constant existed, every registered runner id has its own constant, and the one
 //     owner-name to family-id conversion maps every id and refuses a name no family owns,
@@ -143,11 +142,6 @@ const PolicyFamilyHost *StandingFamily()
   return FindPolicyFamilyHost(PolicyFamilyId::STANDING);
 }
 
-const PolicyFamilyHost *FlowFamily()
-{
-  return FindPolicyFamilyHost(PolicyFamilyId::FLOW_TRACKING);
-}
-
 const PolicyFamilyHost *TennisFamily()
 {
   return FindPolicyFamilyHost(PolicyFamilyId::TENNIS);
@@ -165,24 +159,19 @@ void TestPolicyFamilyRegistration()
   CHECK(tracking != nullptr);
   const PolicyFamilyHost *standing = StandingFamily();
   CHECK(standing != nullptr);
-  const PolicyFamilyHost *flow = FlowFamily();
-  CHECK(flow != nullptr);
   const PolicyFamilyHost *tennis = TennisFamily();
   CHECK(tennis != nullptr);
-  CHECK(FindPolicyFamilyHost(PolicyFamilyId::VAE_TRACKING) == nullptr);
-  CHECK(FindPolicyFamilyHost(PolicyFamilyId::DIFFUSION_TRACKING) == nullptr);
 
   // The keyboard iterates this list, so it must hold exactly the registered families and no
   // duplicate: a duplicated host would answer one byte twice.
   const std::vector<const PolicyFamilyHost *> &registered = RegisteredPolicyFamilyHosts();
-  CHECK(registered.size() == 6U);
-  if (registered.size() == 6U) {
+  CHECK(registered.size() == 5U);
+  if (registered.size() == 5U) {
     CHECK(registered[0] == vendor);
     CHECK(registered[1] == tracking);
     CHECK(registered[2] == standing);
-    CHECK(registered[3] == flow);
-    CHECK(registered[4] == FindPolicyFamilyHost(PolicyFamilyId::JOINT_POSE_TRACKING));
-    CHECK(registered[5] == tennis);
+    CHECK(registered[3] == FindPolicyFamilyHost(PolicyFamilyId::JOINT_POSE_TRACKING));
+    CHECK(registered[4] == tennis);
   }
 
   // Family-identity uniqueness. `FindPolicyFamilyHost` matches on the host's own reported family,
@@ -721,20 +710,6 @@ void TestTrackingEngagementRefusalOrder()
     CHECK(verdict.detail == "leave vendor tracking by restarting from JOINT_DEFAULT; mid-RL switching is disabled");
   }
   {
-    // The D5 lane refuses a+4 and names the key that leaves it.  This is a not-from-hold
-    // verdict: the operator path back is the standing policy, not a switch.
-    PolicyFamilyEngageFacts facts = EngageableFacts();
-    facts.rl_active = true;
-    facts.active_policy = static_cast<int>(PolicyFamilyId::DIFFUSION_TRACKING);
-    facts.blending = true;
-    facts.joint_default_complete = false;
-    const PolicyFamilyEngageVerdict verdict = tracking->RequestEngage(facts);
-    CHECK(verdict.action == PolicyFamilyEngageAction::REFUSE_NOT_FROM_HOLD);
-    CHECK(verdict.detail ==
-          "a+4 is the PPO tracking policy and this run selected a diffusion bundle - press 'a' then '3' to leave "
-          "the D5 lane");
-  }
-  {
     // An RL_ACTIVE run whose owner is the standing policy is the supported switch, and an
     // RL_ACTIVE tracking run re-arms recovery: both are the runtime's effects, so the family
     // reports ENGAGE and stays out of them.
@@ -988,7 +963,7 @@ void TestStandingEngagementRefusalOrder()
     // Any other owner is the mid-RL switch, which the runtime performs: the family reports
     // ENGAGE and stays out of the near-stillness gate and the switch itself.
     for (const PolicyFamilyId owner :
-         {PolicyFamilyId::TRACKING, PolicyFamilyId::VAE_TRACKING, PolicyFamilyId::DIFFUSION_TRACKING}) {
+         {PolicyFamilyId::TRACKING, PolicyFamilyId::JOINT_POSE_TRACKING, PolicyFamilyId::TENNIS}) {
       PolicyFamilyEngageFacts facts = EngageableFacts();
       facts.rl_active = true;
       facts.active_policy = static_cast<int>(owner);
@@ -1372,10 +1347,10 @@ void TestPolicyFamilyOwnerNames()
   // ------------------------------------------------------- owner names (plan R7) ----
   // The policy manager keys a family's runner by this name and reports it as the owner, so the
   // constant and the string the registration used before the constant existed must stay
-  // byte-identical.  The ids are the ones registered at the base commit plus the flow family:
-  // the standing policy and joint_default (the STANDING family's TWO manager runners), tracking,
-  // vae, diffusion and flow.  A constant that drifts here renames a registered runner while every
-  // comparison keeps the old name, which no other test would see.
+  // byte-identical.  The ids are: the standing policy and joint_default (the STANDING family's
+  // TWO manager runners), tracking, vendor, joint_pose and tennis.  A constant that drifts here
+  // renames a registered runner while every comparison keeps the old name, which no other test
+  // would see.
   //
   // The STANDING family has two manager owners and PolicyFamilyOwnerName maps the family to ONE
   // of them: the standing policy's id.  A STANDING registration that means the JOINT_DEFAULT hold
@@ -1383,9 +1358,7 @@ void TestPolicyFamilyOwnerNames()
   CHECK(std::string(PolicyFamilyOwnerName(PolicyFamilyId::STANDING)) == "standing");
   CHECK(std::string(PolicyFamilyOwnerName(PolicyFamilyId::TRACKING)) == "tracking");
   CHECK(std::string(PolicyFamilyOwnerName(PolicyFamilyId::VENDOR_TRACKING)) == "vendor");
-  CHECK(std::string(PolicyFamilyOwnerName(PolicyFamilyId::VAE_TRACKING)) == "vae");
-  CHECK(std::string(PolicyFamilyOwnerName(PolicyFamilyId::DIFFUSION_TRACKING)) == "diffusion");
-  CHECK(std::string(PolicyFamilyOwnerName(PolicyFamilyId::FLOW_TRACKING)) == "flow");
+  CHECK(std::string(PolicyFamilyOwnerName(PolicyFamilyId::JOINT_POSE_TRACKING)) == "joint_pose");
   CHECK(std::string(PolicyFamilyOwnerName(PolicyFamilyId::TENNIS)) == "tennis");
 
   // The six registered owner ids, by the constant each registration site names.
@@ -1393,9 +1366,7 @@ void TestPolicyFamilyOwnerNames()
   CHECK(std::string(policy_family_owner::kStandingPolicy) == "standing");
   CHECK(std::string(policy_family_owner::kTracking) == "tracking");
   CHECK(std::string(policy_family_owner::kVendorTracking) == "vendor");
-  CHECK(std::string(policy_family_owner::kVaeTracking) == "vae");
-  CHECK(std::string(policy_family_owner::kDiffusionTracking) == "diffusion");
-  CHECK(std::string(policy_family_owner::kFlowTracking) == "flow");
+  CHECK(std::string(policy_family_owner::kJointPoseTracking) == "joint_pose");
   CHECK(std::string(policy_family_owner::kTennis) == "tennis");
   // The tennis runner is its own manager id: it shares the standing runner's class and session but
   // never its owner name, because the manager, the evidence and the console key on that name.
@@ -1413,17 +1384,14 @@ void TestPolicyFamilyIdFromOwnerMapsByName()
   CHECK(PolicyFamilyIdFromOwner("standing") == PolicyFamilyId::STANDING);
   CHECK(PolicyFamilyIdFromOwner("tracking") == PolicyFamilyId::TRACKING);
   CHECK(PolicyFamilyIdFromOwner("vendor") == PolicyFamilyId::VENDOR_TRACKING);
-  CHECK(PolicyFamilyIdFromOwner("vae") == PolicyFamilyId::VAE_TRACKING);
-  CHECK(PolicyFamilyIdFromOwner("diffusion") == PolicyFamilyId::DIFFUSION_TRACKING);
-  CHECK(PolicyFamilyIdFromOwner("flow") == PolicyFamilyId::FLOW_TRACKING);
+  CHECK(PolicyFamilyIdFromOwner("joint_pose") == PolicyFamilyId::JOINT_POSE_TRACKING);
   CHECK(PolicyFamilyIdFromOwner("tennis") == PolicyFamilyId::TENNIS);
 
   // The two functions agree for every family: the name a family registers is the name the
   // conversion maps back to that family.
   for (const PolicyFamilyId family :
        {PolicyFamilyId::STANDING, PolicyFamilyId::TRACKING, PolicyFamilyId::VENDOR_TRACKING,
-        PolicyFamilyId::VAE_TRACKING, PolicyFamilyId::DIFFUSION_TRACKING,
-        PolicyFamilyId::FLOW_TRACKING, PolicyFamilyId::TENNIS}) {
+        PolicyFamilyId::JOINT_POSE_TRACKING, PolicyFamilyId::TENNIS}) {
     CHECK(PolicyFamilyIdFromOwner(PolicyFamilyOwnerName(family)) == family);
   }
 
@@ -1441,37 +1409,23 @@ void TestCatalogFamilyMapsByName()
 {
   // ------------------------------------------------------- catalog family -> host id ----
   // The catalog enumeration is not in the host-id order, so every expectation below is written
-  // with the enumerator names.  VELOCITY is the host's STANDING family; VAE and VENDOR exist in
-  // both enumerations in the opposite order and each must keep its own id.
+  // with the enumerator names.  VELOCITY is the host's STANDING family, and the joint-pose
+  // family keeps its own host id.
   CHECK(PolicyFamilyIdFromCatalog(PolicyFamily::VELOCITY) == PolicyFamilyId::STANDING);
   CHECK(PolicyFamilyIdFromCatalog(PolicyFamily::TRACKING) == PolicyFamilyId::TRACKING);
-  CHECK(PolicyFamilyIdFromCatalog(PolicyFamily::VAE_TRACKING) == PolicyFamilyId::VAE_TRACKING);
   CHECK(PolicyFamilyIdFromCatalog(PolicyFamily::VENDOR_TRACKING) == PolicyFamilyId::VENDOR_TRACKING);
-  CHECK(PolicyFamilyIdFromCatalog(PolicyFamily::DIFFUSION_TRACKING) == PolicyFamilyId::DIFFUSION_TRACKING);
+  CHECK(PolicyFamilyIdFromCatalog(PolicyFamily::JOINT_POSE_TRACKING) ==
+        PolicyFamilyId::JOINT_POSE_TRACKING);
 }
 
 void TestCatalogFamilyRawCastWouldBeWrong()
 {
-  // The trap, pinned as a property rather than as prose: for the two families the enumerations
-  // list in the opposite order, a raw cast lands on the other family while the named conversion
-  // does not.  This is what makes the conversion load-bearing.  If a pin here fails, the two
-  // orders changed: re-read the comment on PolicyFamilyIdFromCatalog before letting a cast in.
-  for (const PolicyFamily family : {PolicyFamily::VAE_TRACKING, PolicyFamily::VENDOR_TRACKING}) {
-    CHECK(static_cast<PolicyFamilyId>(static_cast<int>(family)) != PolicyFamilyIdFromCatalog(family));
-  }
-  // Named, so a swap of the two cases in the conversion cannot hide behind the loop above: a
-  // cast would map each of these families onto the other one.
-  CHECK(static_cast<PolicyFamilyId>(static_cast<int>(PolicyFamily::VAE_TRACKING)) ==
-        PolicyFamilyId::VENDOR_TRACKING);
-  CHECK(static_cast<PolicyFamilyId>(static_cast<int>(PolicyFamily::VENDOR_TRACKING)) ==
-        PolicyFamilyId::VAE_TRACKING);
-}
-
-void TestCatalogFlowFamilyMapsToItsOwnId()
-{
-  // FLOW_TRACKING is a family identity of its own: the bundle family maps to the same-named host
-  // id, never to the diffusion id that runs the shared D5 lane.
-  CHECK(PolicyFamilyIdFromCatalog(PolicyFamily::FLOW_TRACKING) == PolicyFamilyId::FLOW_TRACKING);
+  // The trap, pinned as a property rather than as prose: the catalog's JOINT_POSE_TRACKING is
+  // enumerator 3, while the host id is 6, so a raw cast lands on no host family while the named
+  // conversion does not.  This is what makes the conversion load-bearing.  If a pin here fails,
+  // an enumerator moved: re-read the comment on PolicyFamilyIdFromCatalog before letting a cast in.
+  CHECK(static_cast<PolicyFamilyId>(static_cast<int>(PolicyFamily::JOINT_POSE_TRACKING)) !=
+        PolicyFamilyIdFromCatalog(PolicyFamily::JOINT_POSE_TRACKING));
 }
 
 int main()
@@ -1497,7 +1451,6 @@ int main()
   TestPolicyFamilyIdFromOwnerMapsByName();
   TestCatalogFamilyMapsByName();
   TestCatalogFamilyRawCastWouldBeWrong();
-  TestCatalogFlowFamilyMapsToItsOwnId();
   if (failures == 0) std::cout << "policy family host tests: all passed\n";
   return failures ? 1 : 0;
 }

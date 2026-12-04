@@ -221,67 +221,6 @@ int main() {
       std::filesystem::remove_all(anchor_dir);
     }
 
-    // ---- VAE lane serialization (schema v2 fields; legacy records stay readable) ----
-    {
-      const std::string vae_dir = TempDir();
-      InferenceTrace vae_trace;
-      Require(vae_trace.Configure(vae_dir, 16, {{"schema", "x2_inference_trace_v2"}}, &error), error);
-
-      InferenceTraceRecord vae_rec;
-      vae_rec.snapshot_id = 201;
-      vae_rec.policy = "vae-tennis_000";
-      vae_rec.policy_family = "vae_tracking";
-      vae_rec.outcome = "vae_accepted_unique_step";
-      vae_rec.has_vae_request = true;
-      vae_rec.policy_step_token = 4;
-      vae_rec.reference_frame = 3;
-      vae_rec.source_time_us = 1234;
-      vae_rec.encoder_duration_us = 900;
-      vae_rec.decoder_duration_us = 1100;
-      vae_rec.acceptance = "accepted_unique_step";
-      vae_rec.accepted_clock_before = 3;
-      vae_rec.accepted_clock_after = 4;
-      vae_rec.vae_reference = {0.25F, 0.5F};
-      vae_rec.vae_conditioning = {0.125F};
-      vae_rec.vae_previous_action = {0.75F};
-      vae_rec.vae_latent = {0.125F, 0.25F};
-      vae_rec.raw_action = {0.5F};
-      vae_trace.Enqueue(vae_rec);
-
-      // A legacy-shaped record: the v2 keys are present with neutral values, so an old reader
-      // keeps its fields and a new reader never has to guess whether a key is missing.
-      InferenceTraceRecord legacy_rec;
-      legacy_rec.snapshot_id = 202;
-      legacy_rec.outcome = "inference_succeeded";
-      vae_trace.Enqueue(legacy_rec);
-      vae_trace.Finalize();
-
-      const std::string vae_path = Jsonl(vae_dir);
-      Require(!vae_path.empty(), "VAE trace JSONL not created");
-      std::ifstream vae_input(vae_path);
-      std::string vae_text; std::stringstream vae_ss; vae_ss << vae_input.rdbuf(); vae_text = vae_ss.str();
-      Require(vae_text.find("\"has_vae_request\":true") != std::string::npos, "VAE request flag missing");
-      Require(vae_text.find("\"policy_step_token\":4") != std::string::npos, "VAE step token missing");
-      Require(vae_text.find("\"reference_frame\":3") != std::string::npos, "VAE reference frame missing");
-      Require(vae_text.find("\"source_time_us\":1234") != std::string::npos, "VAE source timestamp missing");
-      Require(vae_text.find("\"encoder_duration_us\":900") != std::string::npos, "VAE encoder duration missing");
-      Require(vae_text.find("\"decoder_duration_us\":1100") != std::string::npos, "VAE decoder duration missing");
-      Require(vae_text.find("\"acceptance\":\"accepted_unique_step\"") != std::string::npos, "VAE acceptance missing");
-      Require(vae_text.find("\"accepted_clock_before\":3") != std::string::npos, "VAE clock before missing");
-      Require(vae_text.find("\"accepted_clock_after\":4") != std::string::npos, "VAE clock after missing");
-      Require(vae_text.find("\"vae_reference\":[0.25,0.5]") != std::string::npos, "VAE encoder input missing");
-      Require(vae_text.find("\"vae_conditioning\":[0.125]") != std::string::npos, "VAE conditioning missing");
-      Require(vae_text.find("\"vae_previous_action\":[0.75]") != std::string::npos, "VAE previous action missing");
-      Require(vae_text.find("\"vae_latent\":[0.125,0.25]") != std::string::npos, "VAE mean latent missing");
-      Require(vae_text.find("\"raw_action\":[0.5]") != std::string::npos, "VAE raw action missing");
-      Require(vae_text.find("\"has_vae_request\":false") != std::string::npos, "legacy record VAE flag missing");
-      Require(vae_text.find("\"vae_conditioning\":[]") != std::string::npos, "legacy record VAE arrays not neutral");
-      // The legacy fields must still be present in the same records.
-      Require(vae_text.find("\"observation\":[]") != std::string::npos, "legacy observation key lost");
-      Require(vae_text.find("\"joint_names\":[]") != std::string::npos, "legacy joint_names key lost");
-      std::filesystem::remove_all(vae_dir);
-    }
-
     std::filesystem::remove_all(dir);
     return 0;
   } catch (const std::exception &e) {

@@ -22,9 +22,7 @@
 #   D  dependency closure (ldd under arm64 userspace, no 'not found')
 #   E  GLIBC/GLIBCXX symbol-version audit
 #   F  config validation: structural/path check plus the controller's own loader
-#      (`--check-config`, run under QEMU against the built binary). A D5 diffusion bundle is
-#      additionally gated against the opt-in root-state config (ROOT_STATE_CONFIG) with
-#      `--launch-mode hardware`, which is what authorizes its hardware launch.
+#      (`--check-config`, run under QEMU against the built binary).
 #   G  C++ ONNX Runtime smoke test (contract-shaped inputs, finite outputs) and, for the
 #      velocity contract, the adapter metadata rules the runtime depends on
 set -euo pipefail

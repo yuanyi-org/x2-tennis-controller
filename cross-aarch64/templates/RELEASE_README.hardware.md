@@ -8,9 +8,7 @@ Built and verified offline on the workstation; see the repository docs
 ## What is in here
 
 - `install/` — colcon merge-install prefix (`aimdk_msgs` + `x2_rl_deploy_controller`)
-- `config/hardware/x2_standing_root_state.yaml` — the hardware config this release runs by
-  default (declares `hardware.root_state` and `hardware.diffusion`)
-- `config/hardware/x2_standing.yaml` — the pre-D5 stand config; no estimator, no D5 lane
+- `config/hardware/x2_standing.yaml` — the hardware config this release runs by default
 - `config/hardware/<profile>.yaml` — the measured native joint profile it references
   (`profile.path` is relative, so the config and its profile travel together)
 - `config/rl_model/<model>.onnx` — the standing velocity policy that config references
@@ -18,13 +16,8 @@ Built and verified offline on the workstation; see the repository docs
 - `config/rl_model/<tracking-model>.onnx` — legacy local tracking default; its effective
   gain is the `1.0` declared in `tracking_policy.gain_multiplier`
 - explicit `--include-policy NAME` assets and exact optional `<NAME>.yaml` sidecars only;
-  the manifest lists every included model/sidecar hash. A version-2/3 VAE bundle is shipped as
-  its descriptor `config/rl_model/<NAME>.yaml` plus the files it names under
-  `config/rl_model/<NAME>/`; the manifest records the descriptor, and the descriptor pins every
-  closure file hash. A D5 diffusion bundle is shipped as `config/rl_model/<NAME>/descriptor.json`
-  plus the seven assets it declares and any `references/<id>.json` guidance tables; the manifest
-  records the descriptor and `VERIFY.txt` pins every asset and reference hash. Installing a
-  bundle enables nothing: the operator still has to select `<NAME>`.
+  the manifest lists every included model/sidecar hash. Installing a policy enables nothing:
+  the operator still has to select `<NAME>`.
 - `third_party/onnxruntime/` — ONNX Runtime aarch64 lib + licenses
 - `bin/env.sh` — set the bundle's runtime environment (sources the bundle's ROS prefix)
 - `bin/launch.sh` — operator entry point; accepts `--list-policies`, `--check-config`,
@@ -51,10 +44,7 @@ of these, in this order:
    `command.acknowledge_unmeasured_profiles: true` before command mode will start.
 3. An `--observe-only --tracking-policy NAME` run on PC2 first: it constructs no publishers
    and cannot command the robot. For a legacy single-graph policy its non-commanding lifecycle
-   remains the standing path; it is not a live tracking dry-run. For a version-2 VAE bundle it
-   *does* exercise the bundle (encoder + decoder, hypothetical previous-action history, its own
-   diagnostic clip) while staying in observe-only — that proves inference plumbing and tensor
-   shapes, not closed-loop stability, and every activation key stays refused.
+   remains the standing path; it is not a live tracking dry-run.
 4. The independent stop verified working, and the harness rigged, before any
    command-producing mode. The vendor-documented immediate stop is the handheld remote
    controller entering **zero-torque mode** (short-press `L1 + R1 + Create`; damping is
@@ -67,47 +57,17 @@ of these, in this order:
 5. `--hardware` requires the robot to be in the developer motion-control state; the
    controller never migrates states itself.
 
-## D5 diffusion bundle (only when one is included)
-
-A `--include-policy` D5 bundle adds an experiment that runs on the hardware lane. Do not start
-it like the other named policies:
-
-- Its measured state comes from the root-state estimator, not a simulator snapshot. The default
-  config `x2_standing_root_state.yaml` already declares `hardware.root_state` and
-  `hardware.diffusion`, so a D5 selection needs no environment variable. The older
-  `x2_standing.yaml` declares neither, and the controller refuses a D5 selection under it; for a
-  pre-D5 stand select it by name instead: `bin/launch.sh --observe-only --config x2_standing.yaml`
-  (or `--hardware --config x2_standing.yaml`). A
-  config that declares `hardware.root_state` also starts the root-state estimator, unless
-  `X2_SKIP_ROOT_STATE_ESTIMATOR=1` is set.
-- That config is the hardware declaration. The descriptor's own
-  `simulation_only: true` field is a frozen closure-format invariant: it neither authorizes nor
-  blocks a hardware launch, and no simulator state can authorize one.
-- Offline preflight, before any ROS run. `bin/launch.sh --check-config --tracking-policy NAME`
-  validates the selected config, the closure AND the launch-mode agreement: the launcher passes
-  `--launch-mode hardware` itself, and the configuration declares `launch_mode: hardware`. Exit 0
-  means the declaration
-  and the launch mode agree; a simulation-only declaration is refused (exit 4).
-- On the robot, `--observe-only` first and confirm the `root_state` evidence line reports
-  finite values, `ready=1`, `sensor_age_ms` below 100 and an advancing `sample_seq`. Only then
-  `--hardware`. The launcher starts the estimator as a child when the selected config declares
-  `hardware.root_state`.
-- The D5 closure is a closure-format record only. This release does not establish physical
-  tracking quality, and neither the gate result nor the release enables hardware operation by
-  itself.
-
 ## Runtime notes for PC2
 
 - **The Orin clock lock is applied by the launcher**, because neither setting survives a reboot.
-  A `--hardware` or `--observe-only` run first executes, before the controller or the worker
-  starts (so the worker's TensorRT engine build also runs locked):
+  A `--hardware` or `--observe-only` run first executes, before the controller starts:
 
   ```bash
   sudo nvpmodel -m 0      # MAXN_SUPER
   sudo jetson_clocks
   ```
 
-  Measured on this robot 2026-10-13: one 20-step plan through the deployed worker fell from
+  Measured on this robot 2026-10-13: one 20-step policy inference fell from
   **93.5 ms to 50.6 ms**, because the GPU then ran its passes at 1170 MHz instead of about
   306 MHz. Both commands need root: the launcher uses passwordless sudo when it is configured,
   and otherwise lets sudo prompt on the operator's terminal. A launch with no terminal warns and
@@ -153,12 +113,6 @@ bin/launch.sh --hardware --tracking-policy gravity
 
 `a+4` engages that one selected experiment after JOINT_DEFAULT. Named sidecars are the authority
 for optional gain/timing declarations; absent sidecars use the explicit named default gain `1.0`.
-For a version-2 VAE bundle the bundle contract is the authority instead: it must agree with the
-pose the pre-RL preparation holds or the controller refuses engagement, and its `Kp/Kd` are
-applied once through the existing pipeline. `a+4` plays the clip once and then holds the authored
-final reference frame while inference continues (exactly one `vae_endpoint` evidence event, no
-wrap). `a+6` (auto-recovery) is refused for a VAE bundle without engaging anything — use the
-standing policy when recovery is wanted.
 Vendor (`29/151`) policies are simulation-only, cannot be packaged in a hardware release, and
 are never enabled by a sidecar flag. In named mode `a+5` remains unavailable; it is a legacy
 simulation-only shortcut only.

@@ -257,14 +257,6 @@ struct HardwareConfig
   {
     bool configured{false};
     bool release_harness{false};
-    // OPTIONAL simulated-plant + measured-state mode (`measured_state: estimator`).  The plant is
-    // still the vendor simulator, but the D5 world state is the MEASURED one: the estimator's
-    // `/x2_root_state` subscription and the HAL sensors, exactly the path the robot runs.  This is
-    // the only combination in which a simulation launch reads `hardware.root_state`.  It requires
-    // `hardware.root_state` and `hardware.diffusion`, and it forbids a `sim.diffusion` snapshot
-    // because that packet would be a second measured-state source.  Both refusal sites read this
-    // flag, so the mode is never inferred and never resolved silently.
-    bool measured_state_estimator{false};
     std::string ctrl_file{"/tmp/x2_hook_ctrl"};
     // The tennis ball's world weld is a SEPARATE latch in the bandhook shim: the band release does
     // not clear it.  `on_engage` writes both commands at the first accepted RL step, which is the
@@ -299,164 +291,8 @@ struct HardwareConfig
       double early_frame{0.0};  // optional earlier switch (0 = use detected endpoint)
       double blend_s{0.0};      // optional physical target/gain blend (0 = direct)
     } recovery;
-
-    // OPTIONAL D5 diffusion state-provider block (`sim.diffusion`).  It exists only in a D5
-    // simulation config: the `diffusion_tracking` family is hard-refused without it, and a
-    // robot/default config therefore cannot select that family at all.  The snapshot path is
-    // the shim's coherent read-only packet; the controller never estimates this state and
-    // never reads the legacy ~20 Hz harness file.
-    struct Diffusion
-    {
-      bool configured{false};
-      std::string snapshot_path;      // required when the block is present
-      std::string worker_executable;  // default: the planner worker next to this binary
-      std::string request_channel;    // default: a private per-process unix socket path
-      std::string segment_id{"d5_sim"};
-      // The frozen 20-body contract order, declared explicitly.  The reader validates the body
-      // names in the live packet against this list; an unresolved or reordered packet is
-      // rejected instead of being silently accepted.
-      std::vector<std::string> expected_bodies;
-      // Optional explicit identity guards: when enabled, a mismatch is a hard refusal.
-      bool require_model_identity{false};
-      std::uint64_t expected_model_identity{0};
-      bool require_trial_generation{false};
-      std::uint64_t expected_trial_generation{0};
-      /// Controller-selected provider for the D5 denoiser only.  The bundle backend remains
-      /// cpu_ort; this value never changes the descriptor or the encoder/decoder provider.
-      OrtExecutionProviderConfig execution_provider;
-      /// Bound for the spawned planner worker to report READY at controller startup, in
-      /// milliseconds.  The worker runs one discarded denoiser call before READY to pay the
-      /// accelerator kernel compilation; on a device whose architecture has no shipped binary
-      /// that compilation takes tens of seconds on the first machine that runs it.  The default
-      /// keeps the historical 10 s bound for in-process CPU work.
-      int planner_ready_timeout_ms{10000};
-      // Closed-loop phase selection for the D5 lane.  True chooses the executed plan row from
-      // the measured pose (forward-only local minimum of a weighted physical pose distance) and
-      // labels each new request with the tick after the last executed row, so the guidance
-      // reference follows the robot instead of the wall clock.  False keeps the legacy
-      // open-loop tick mapping.  The three weights score the mean body offset (metres), the root
-      // displacement (metres) and the root orientation difference (radians).
-      bool phase_selection{false};
-      double pose_error_body_weight{10.0};
-      double pose_error_root_weight{1.0};
-      double pose_error_orientation_weight{1.0};
-      /// Shape of the closed-loop phase selection.  `phase_lead_rows` is how many frames the
-      /// EXECUTED frame leads the frame the measurement matched: 1 is the historical behaviour, a
-      /// larger value asks the robot for a pose further ahead.  `phase_search_back_rows` is how
-      /// far before the phase reached the search starts: 1 is historical, a larger value lets the
-      /// walk step back so a stall can recover.  Both are clamped to the plan horizon.
-      int phase_lead_rows{1};
-      int phase_search_back_rows{1};
-      /// Control ticks the phase may stay parked before it is forced forward by one frame.  0
-      /// disables the lock break, which keeps the historical behaviour.
-      int phase_lock_break_ticks{0};
-      /// Decode-only look-ahead: the plan row decoded by the owner is the scheduled row plus this
-      /// many rows, clamped to the 32-row plan horizon.  0 keeps the historical behaviour.  The
-      /// pose selection and the phase bookkeeping are unchanged.
-      int decode_extra_lead_rows{0};
-      /// Endpoint handover gate of the guided D5 lane.  At the clip endpoint the lane hands the
-      /// command path to the standing policy; while the measured pelvis tilt exceeds this value
-      /// the switch is deferred and the lane keeps its final reference hold.  180 (the default)
-      /// never blocks, so an existing configuration behaves exactly as it did before.
-      double endpoint_handover_tilt_deg{180.0};
-      /// Emulated denoiser latency per plan request, in milliseconds, for a simulation latency
-      /// study.  -1 means the file does not declare it and the worker's own environment
-      /// (`X2_D5_DENOISE_DELAY_MS`) applies; 0 is the real path with no emulation.
-      int denoise_delay_ms{-1};
-      // History start for the D5 lane.  "reference_pairs" (default) keeps the frozen reference
-      // roll-out: eight pairs must be committed on the command path before warmup.  "zero_fill"
-      // seeds eight absent rows, so the lane never builds a reference command and never needs
-      // command ownership before its first planned action.  "noise_k1000" is the same absent-row
-      // start with the training fill: the eight rows carry the highest diffusion level instead of
-      // the exact raw-zero token.  The value is echoed in the evidence.
-      std::string history_init{"reference_pairs"};
-      bool zero_fill_history{false};
-      bool noise_fill_history{false};
-      // Injected history: the eight past rows are encoded from the selected member's reference motion
-      // instead of left absent.  Exclusive with the two starts above, because all three own rows
-      // 0..7 of the same window.  The value and the resolved start frame are echoed in the evidence.
-      bool history_injection{false};
-      /// First reference frame of the injected history.  Frames `F..F+7` are the history and the plan
-      /// starts at `F+8`.  The console can override it per engagement when the prompt lands; until then
-      /// this is the only way to place the start frame.
-      int history_start_frame{0};
-      /// Trial B: the injected rows carry the guidance clip's own states instead of the measured
-      /// engagement state.  Selected by `history_state_source: reference`.
-      bool history_state_from_reference{false};
-      /// The current row fed to the sampler carries the guidance clip's own state at the request's
-      /// reference frame, on every control frame, instead of the measured pose.  Selected by
-      /// `current_state_source: reference`.  Guided engagement only.
-      bool current_state_from_reference{false};
-      /// Absent-row noise fill (`history_init: init_noise_k1000`).  A row the lane has not yet
-      /// replaced with a committed pair carries the highest diffusion level instead of the raw-zero
-      /// token, and a row a real receipt filled stays the real history, so the history starts as
-      /// noise and becomes real one frame at a time.  Distinct from `noise_fill_history`, which masks
-      /// every past row on every request whatever it holds.
-      bool noise_fill_absent{false};
-      /// Plan chaining (`history_init: plan_chain`).  Rows 0..7 of a request after the first come
-      /// from the previous accepted plan instead of a start mode.  `zero_fill_history` is also set
-      /// because the first request of an engagement has no previous plan and carries the zero-fill
-      /// history; `noise_fill_history`, `noise_fill_absent` and `history_injection` stay clear.
-      bool plan_chaining{false};
-      /// Blend weight of the chained current row (`clamp_ratio`).  Row 8 is `clamp_ratio * plan
-      /// row + (1 - clamp_ratio) * measured`.  Valid range [0, 1); 1.0 is refused because a stalled
-      /// phase match would then hold the previous plan as a fixed point.  Meaningful only with
-      /// `plan_chaining`.
-      double clamp_ratio{0.9};
-      /// Rebase frame origin (`plan_frame_origin`).  `frozen` uses one rebase frame for a whole
-      /// engagement, taken from the first request's current row, so a copied plan row keeps the
-      /// same root block.  `per_plan` keeps the origin at row 8 of every request and transforms the
-      /// copied rows into it.
-      bool plan_frame_frozen{true};
-      /// Whether the config file named `plan_frame_origin`.  When the key is absent the frozen
-      /// frame is used only while `plan_chaining` is set (the pre-key behaviour); an explicit
-      /// `frozen` freezes it whether or not chaining is on, and `per_plan` never freezes.  See
-      /// `DiffusionRuntimeConfig::plan_frame_origin_specified`.
-      bool plan_frame_origin_specified{false};
-      /// Length in records of the `X2_DEBUG` cycle trace (`cycle_trace_records`), long enough to
-      /// measure a whole engagement.  Only an already opt-in debug writer is lengthened.
-      /// Default: 512 entries.  At 50 Hz that is 10.2 s of owned cycles and 28.5 MB of window
-      /// record, which covers one engagement; the writer stops at a 512 MiB ceiling.
-      int cycle_trace_records{512};
-    } diffusion;
   } sim;
 
-  // OPTIONAL motion-policy -> standing handover ('a'+6) for the VAE lane. Deliberately NOT
-  // under `sim:`: the same block is read from simulator and robot configs, so the handover
-  // has no sim-only branch and no environment-specific code path. The endpoint is the
-  // selected bundle's KNOWN clip length (its motion table), never an ONNX probe, so a
-  // handover is reproducible for a given bundle and needs no per-model digest. The legacy
-  // PPO lane keeps `sim.recovery` unchanged.
-  //
-  // The standing policy runs in shadow during the engagement and assumes command ownership
-  // at `clip_end - early_s`; `blend_s` blends physical targets and gains from the measured
-  // pose. 'a'+'6' arms one engagement; `recovery.enabled: true` arms every VAE engagement
-  // automatically.
-  struct Recovery
-  {
-    bool   enabled{false};  // auto-arm on every VAE engagement
-    double early_s{0.16};   // hand over this long before the clip end (0 = exactly at the end)
-    double blend_s{0.10};   // physical target/gain blend into standing (0 = direct switch)
-  } recovery;
-
-  // OPTIONAL hardware root-state block (`hardware.root_state`), Stage A. It declares that a
-  // root-state estimator node publishes the measured planar root position and velocity, and
-  // the runtime then subscribes to it and validates every sample.  Absent in every existing
-  // config: without the block nothing is subscribed and no launch behaviour changes.  The
-  // declaration enables no policy by itself — the diffusion family keeps its own gate.
-  struct RootState
-  {
-    bool        configured{false};
-    std::string topic{"/x2_root_state/odometry"};
-    std::string diagnostics_topic{"/x2_root_state/diagnostics"};
-    int         max_age_ms{100};   // the operator's staleness limit (arrival age and sensor age)
-    // Readiness expiry for the estimator's 1 Hz diagnostics.  A previous ready:true stops
-    // authorising the sample once the last readable diagnostics is older than this.  The
-    // provider defaults to the same 3000 ms, so the block behaves correctly while a runtime
-    // that has not yet forwarded the field still uses the documented default.
-    int         diagnostics_timeout_ms{3000};
-    bool        require_ready{true};  // gate on the estimator's diagnostics ready flag
-  } root_state;
 
   /// Which producer a `hardware.ball_observation` block selects.  `kStereo` is the camera contract
   /// below and the behaviour of every config that does not name a source; `kMocap` replaces the
@@ -475,8 +311,7 @@ struct HardwareConfig
   //
   // There is deliberately NO age or timeout key.  The ball estimate is reused indefinitely: it is
   // not safety critical, and perception runs at about 19 Hz against a 50 Hz policy, so most ticks
-  // must serve the previous sample by construction.  See `ball_observation_provider.h`; do not
-  // add an age limit here to match `hardware.root_state`.
+  // must serve the previous sample by construction.  See `ball_observation_provider.h`.
   struct BallObservation
   {
     bool        configured{false};
@@ -539,82 +374,12 @@ struct HardwareConfig
     } mocap;
   } ball_observation;
 
-  // OPTIONAL hardware D5 lane block (`hardware.diffusion`).  It carries the lane and worker
-  // settings of a HARDWARE D5 launch: the measurement itself comes from `hardware.root_state` and
-  // from the HAL sensors, so this block declares no state path.  A launch that selects the
-  // diffusion family with `hardware.root_state` must also declare this block; every default robot
-  // config omits both and is therefore unchanged.
-  struct Diffusion
-  {
-    bool configured{false};
-    std::string worker_executable;  // default: the planner worker next to this binary
-    std::string request_channel;    // default: a private per-process unix socket path
-    std::string segment_id{"d5_hardware"};
-    /// Controller-selected provider for the D5 denoiser only, exactly as in the simulation
-    /// block.  The bundle backend remains cpu_ort; this value never changes the descriptor or the
-    /// encoder/decoder provider.
-    OrtExecutionProviderConfig execution_provider;
-    int planner_ready_timeout_ms{10000};
-    // Closed-loop phase selection of the hardware D5 lane; see the simulation block above.
-    // Off by default: a hardware launch keeps the legacy open-loop tick mapping until the
-    // operator enables it in the config.
-    bool phase_selection{false};
-    double pose_error_body_weight{10.0};
-    double pose_error_root_weight{1.0};
-    double pose_error_orientation_weight{1.0};
-    /// Shape of the closed-loop phase selection; see the simulation block above.
-    int phase_lead_rows{1};
-    int phase_search_back_rows{1};
-    /// Phase lock break; see the simulation block above.  0 disables it.
-    int phase_lock_break_ticks{0};
-    /// Decode-only look-ahead; see the simulation block above.  0 disables it.
-    int decode_extra_lead_rows{0};
-    /// Endpoint handover gate; see the simulation block above.  180 never blocks.
-    double endpoint_handover_tilt_deg{180.0};
-    /// Emulated denoiser latency per plan request; see the simulation block above.  It is a
-    /// measurement tool, so it is available in both modes and off by default.
-    int denoise_delay_ms{-1};
-    // History start of the hardware lane.  `zero_fill` and `noise_k1000` are the supported
-    // values: the lane then never drives the robot from the reference VAE, so the standing policy
-    // keeps command ownership through the whole preparation (a+7 and a+8 alike).  `reference_pairs`
-    // is refused on hardware.
-    std::string history_init{"zero_fill"};
-    bool zero_fill_history{true};
-    bool noise_fill_history{false};
-    // Injected history, as in the simulation block.  On hardware it replaces the absent-row start,
-    // so `zero_fill_history` is false for this mode and the reference roll-out stays closed.
-    bool history_injection{false};
-    /// First reference frame of the injected history, as in the simulation block.
-    int history_start_frame{0};
-    /// Trial B, as in the simulation block.
-    bool history_state_from_reference{false};
-    /// The reference-sourced current row, as in the simulation block.
-    bool current_state_from_reference{false};
-    /// The absent-row noise fill, as in the simulation block.
-    bool noise_fill_absent{false};
-    /// Plan chaining (`history_init: plan_chain`), as in the simulation block.  It also sets
-    /// `zero_fill_history`: the first window of an engagement is the zero-fill start.
-    bool plan_chaining{false};
-    /// Blend weight of the chained current row (`clamp_ratio`), as in the simulation block.
-    double clamp_ratio{0.9};
-    /// Rebase frame origin (`plan_frame_origin`), as in the simulation block.
-    bool plan_frame_frozen{true};
-    /// Whether the config file named `plan_frame_origin`, as in the simulation block.
-    bool plan_frame_origin_specified{false};
-    /// Length in records of the `X2_DEBUG` cycle trace (`cycle_trace_records`), as in the
-    /// simulation block.
-    /// Default: 512 entries.  At 50 Hz that is 10.2 s of owned cycles and 28.5 MB of window
-    /// record, which covers one engagement; the writer stops at a 512 MiB ceiling.
-    int cycle_trace_records{512};
-  } diffusion;
-
   // OPTIONAL joint-pose denoiser block (`joint_pose` in the YAML).  It carries the ONNX Runtime
   // execution provider for the 68-channel joint-pose flow denoiser, and nothing else.  The
   // provider is a controller-config value, not a bundle value, exactly as
-  // `ort_provider_config.h` states, so it follows the same rule as the D5 denoiser.
+  // `ort_provider_config.h` states.
   //
-  // Why a separate block instead of `hardware.diffusion.execution_provider`: that one is a
-  // hardware-only D5 block, and a joint-pose bundle needs no measured-state source, so its
+  // The block is top-level because a joint-pose bundle needs no measured-state source, so its
   // provider must also be settable in a simulation launch.  An absent block leaves the provider
   // at the CPU default, which is exactly the behaviour before this block existed.
   struct JointPose
@@ -623,22 +388,6 @@ struct HardwareConfig
     bool configured{false};
   } joint_pose;
 
-  // OPTIONAL root-velocity guidance block (`a+9`, `diffusion.velocity_guidance` in the YAML).
-  // The mode is reference-free: it steers the D5 plan toward a fixed world-frame planar velocity
-  // and needs no clip, so the block carries only the tuning contract.  It is top-level because
-  // the same operator surface serves both measured-state sources; an absent block leaves the
-  // mode disabled and a+9 refused.  `strength` is NOT numerically equal to an mjlab D4a
-  // strength: this path is reconstruction guidance, not input-VJP, so a D4a value does not
-  // transfer.  A strength of 0 keeps both samplers bit-identical to the unguided path.
-  struct VelocityGuidance
-  {
-    bool   enabled{false};
-    double speed_mps{0.5};            ///< goal magnitude of every direction key
-    double strength{0.0};             ///< 0 keeps the unguided sampler bit-identical
-    double gradient_clip_norm{1.0};   ///< L2 bound of one guidance gradient
-    int    first_row{9};              ///< kCurrentRow + 1; never below it
-    int    last_row{40};              ///< last generated row (kWindowRows - 1)
-  } velocity_guidance;
 
   struct Evidence
   {

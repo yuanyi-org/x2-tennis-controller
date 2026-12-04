@@ -20,7 +20,7 @@
 #include <Eigen/Geometry>
 
 #include "x2_rl_deploy_controller/joint_pose_types.h"
-#include "x2_rl_deploy_controller/vae_tracking_adapter.h"
+#include "x2_rl_deploy_controller/motion_reference.h"
 
 namespace x2::joint_pose
 {

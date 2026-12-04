@@ -1,7 +1,6 @@
 // HardwareRuntime: the interactive console.
 //
-// One key handler for the standing menu and one for the member menus, the help text, the status
-// line and the keyboard thread loop.
+// One key handler, the help text, the status line and the keyboard thread loop.
 //
 // This is a partial-class split: every hardware_*.cc file in this package defines members of
 // the one class declared in hardware_runtime.h.
@@ -48,116 +47,8 @@ using x2_rl_deploy_controller::SourceStampState;
 using x2_rl_deploy_controller::TopicDiagnostics;
 using x2_rl_deploy_controller::kReceiveTopicCount;
 
-void HardwareRuntime::HandleMenuKey(char key)
-{
-  if (!menu_open_) return;
-  const bool guidance_menu = guidance_menu_;
-  const auto close_menu = [this]() {
-    menu_open_ = false;
-    menu_with_recovery_ = false;
-    guidance_menu_ = false;
-    menu_buffer_.clear();
-    std::fprintf(stdout, "\n");
-    std::fflush(stdout);
-  };
-  // One menu buffer, two pickers: the byte table and the commit target are the only differences.
-  const VaeMenuAction action = guidance_menu ? ClassifyGuidanceReferenceMenuByte(menu_buffer_, key)
-                                             : ClassifyVaeMenuByte(menu_buffer_, key);
-  switch (action) {
-    case VaeMenuAction::STOP:
-      close_menu();
-      EnterLatchedDamping("operator_stop", std::string("keyboard '") + key + "'");
-      return;
-    case VaeMenuAction::CANCEL:
-      close_menu();
-      if (guidance_menu) {
-        // Opening the menu installed nothing, so a cancel leaves the standing policy in control.
-        ClearGuidanceSelection("menu cancel");
-        RCLCPP_INFO(this->get_logger(), "D5 guidance reference menu cancelled");
-        evidence_.Event("guidance_menu_cancel", "buffer=");
-        return;
-      }
-      RCLCPP_INFO(this->get_logger(), "VAE member menu cancelled");
-      evidence_.Event("vae_menu_cancel", "buffer=");
-      return;
-    case VaeMenuAction::COMMIT: {
-      const std::string buffer = menu_buffer_;
-      if (guidance_menu) {
-        if (!SelectGuidanceReference(buffer)) {
-          // Keep the menu open so the operator can correct the id without re-arming.
-          std::fprintf(stdout, "\n");
-          std::fflush(stdout);
-          PrintGuidanceReferenceMenu();
-          return;
-        }
-        close_menu();
-        RequestGuidedPreparation();
-        return;
-      }
-      const bool with_recovery = menu_with_recovery_;
-      int member_index = -1;
-      std::string parse_error;
-      const VaeMemberPayload *member = nullptr;
-      if (ParseVaeMemberRid(buffer, vae_bundle_.member_count(), &member_index, &parse_error)) {
-        member = vae_bundle_.SelectedMember(member_index);
-      }
-      if (member == nullptr) {
-        // Keep the menu open so the operator can correct the id without re-arming.
-        std::fprintf(stdout, "\n");
-        std::fflush(stdout);
-        RCLCPP_WARN(this->get_logger(), "unknown reference id '%s'", buffer.c_str());
-        evidence_.Event("vae_menu_unknown", "buffer=" + buffer);
-        PrintVaeMemberMenu();
-        return;
-      }
-      close_menu();
-      evidence_.Event("vae_menu_select",
-                      "rid=" + buffer + " index=" + std::to_string(member_index) +
-                          " teacher_id=" + member->teacher_id +
-                          " motion_sha256=" + member->motion_sha256);
-      RequestVaePolicy(member_index, with_recovery);
-      return;
-    }
-    case VaeMenuAction::BACKSPACE:
-      if (!menu_buffer_.empty()) menu_buffer_.pop_back();
-      EchoMenuInput();
-      return;
-    case VaeMenuAction::APPEND:
-      menu_buffer_.push_back(key);
-      EchoMenuInput();
-      return;
-    case VaeMenuAction::REPRINT:
-      if (guidance_menu) {
-        PrintGuidanceReferenceMenu();
-        return;
-      }
-      PrintVaeMemberMenu();
-      return;
-    case VaeMenuAction::MODE_KEY:
-      close_menu();
-      HandleKey(key);
-      return;
-    case VaeMenuAction::IGNORE:
-    default:
-      return;
-  }
-}
-
 void HardwareRuntime::PrintHelp()
 {
-  // Why a+8 will refuse, in one short suffix: the guided flow needs the optional reference list
-  // and the zero-filled history the reference bootstrap would replace.
-  std::string a8_note;
-  if (!diffusion_configured_) a8_note = "; not configured - a+8 ignored";
-  else if (!diffusion_lane_config_.zero_fill_history && !diffusion_lane_config_.history_injection) {
-    a8_note = "; needs history_init: zero_fill or encode_reference";
-  }
-  else if (guidance_references_.empty()) a8_note = "; the selected bundle has no guidance references";
-  std::string a9_note;
-  if (!diffusion_configured_) a9_note = "; not configured - a+9 ignored";
-  else if (!cfg_.velocity_guidance.enabled) {
-    a9_note = "; diffusion.velocity_guidance.enabled is false";
-  }
   // The tennis family is the loaded velocity export, so the one thing that can make a+t inert is
   // an export without a ball term: the family then reports "not configured" and refuses.
   std::string tennis_note;
@@ -197,12 +88,6 @@ void HardwareRuntime::PrintHelp()
               "   a then 4   tracking policy (same gate; placeholder gains%s)\n"
               "   a then 5   SDK vendor tracking policy (29 joints / 151 observations%s)\n"
               "   a then 6   tracking WITH auto-recovery (shadow standing + handover at motion end%s)\n"
-              "   a then 7   D5 unguided plan (diffusion or flow): %s%s\n"
-              "   a then 8   D5 guided plan (diffusion or flow): pick a verified reference motion; the guided\n"
-              "              plan starts from standing after the manager accepts its first action%s\n"
-              "   a then 9   D5 root-velocity guidance: arm w/a/s/d steering (no reference clip%s)\n"
-              "              while armed: w/s/d steer and s does not print status; a sets left AND opens the\n"
-              "              arm window, so a+3..a+8 still work; 0/1 stop and 2 JOINT_DEFAULT always work\n"
               "   a then t   tennis policy: the velocity export that ends with a ball term (ball_pos,\n"
               "              105 wide, or the ball_hist_pelvis history, 112 wide); it reuses\n"
               "              the ball estimate and refuses until one has arrived%s\n"
@@ -215,14 +100,6 @@ void HardwareRuntime::PrintHelp()
               tracking_configured_ ? "" : "; not configured - a+4 ignored",
               vendor_tracking_configured_ ? "" : "; not configured - a+5 ignored",
               (tracking_configured_ && recovery_end_frame_ > 0.0) ? "" : "; no motion endpoint probed",
-              diffusion_lane_config_.history_injection
-                  ? "injected reference history (8 encoded rows); holds until the first plan"
-                  : (diffusion_lane_config_.zero_fill_history
-                         ? "zero-fill start (no reference roll-out); holds until the first plan"
-                         : "reference bootstrap (8 committed pairs)"),
-              diffusion_configured_ ? "" : "; not configured - a+7 ignored",
-              a8_note.c_str(),
-              a9_note.c_str(),
               tennis_note.c_str(),
               cfg_.safety.switch_blend_s,
               ball_release_note.c_str(),
@@ -272,35 +149,11 @@ void HardwareRuntime::PrintStatus()
   const bool motion_policy = ActiveIsMotionPolicy() && in_rl;
   std::string policy_note;
   if (in_rl) policy_note = std::string(" (") + ActivePolicyName(active_policy_.load()) + " policy)";
-  if (active_policy_.load() == ActivePolicy::VAE_TRACKING && !vae_policy_name_.empty()) {
-    policy_note += " " + vae_policy_name_ + " [" + vae_bundle_.contract.endpoint + "]";
-  }
-  if ((active_policy_.load() == ActivePolicy::DIFFUSION_TRACKING ||
-       active_policy_.load() == ActivePolicy::FLOW_TRACKING) &&
-      diffusion_lane_ != nullptr) {
-    policy_note += " " + diffusion_policy_name_ + " " +
-                   x2::d5::DiffusionLifecycleName(diffusion_lane_->lifecycle()) +
-                   " pairs=" + std::to_string(diffusion_lane_->bootstrap_pairs()) + "/8";
-    if (diffusion_reference_active_.load()) policy_note += " reference-commanding";
-    // Guided engagement state, for the live rehearsal: whether a reference is selected for this
-    // episode, whether the first accepted guided action committed the reference clock, and
-    // whether the `f+16` endpoint already asked for the standing handover.
-    if (diffusion_lane_->guidance_selected()) {
-      policy_note += " guided";
-      if (diffusion_lane_->guidance_clock_started()) policy_note += " clock=running";
-      if (diffusion_lane_->guidance_endpoint_reached()) policy_note += " endpoint=handover-requested";
-    }
-  }
   if (motion_policy) {
     double ts = 0.0;
     if (active_policy_.load() == ActivePolicy::TRACKING) {
       std::lock_guard<std::mutex> alock(tracking_adapter_mutex_);
       ts = tracking_adapter_.time_step();
-    } else if (active_policy_.load() == ActivePolicy::VAE_TRACKING) {
-      std::lock_guard<std::mutex> alock(vae_adapter_mutex_);
-      ts = static_cast<double>(vae_active_motion_.current_frame());
-      policy_note += " frames=" + std::to_string(vae_active_motion_.frame_count()) +
-                     (vae_active_motion_.at_endpoint() ? " endpoint=held" : "");
     } else {
       std::lock_guard<std::mutex> alock(vendor_tracking_adapter_mutex_);
       ts = vendor_tracking_adapter_.time_step();
@@ -318,51 +171,17 @@ void HardwareRuntime::PrintStatus()
       }
     }
   }
-  // The armed root-velocity console is a modal keyboard state, so name its direction here: after
-  // a+9 the same byte no longer means status or the arm prefix, and the operator must know which
-  // direction the next request will carry.
-  std::string velocity_guidance_note;
-  if (velocity_guidance_prepared_.load(std::memory_order_acquire)) {
-    velocity_guidance_note =
-        " velocity_guidance=armed direction=" +
-        std::string(VelocityGuidanceDirectionName(
-            velocity_guidance_direction_.load(std::memory_order_acquire))) +
-        " strength=" + std::to_string(cfg_.velocity_guidance.strength);
-  }
   RCLCPP_INFO(this->get_logger(),
               "status: mode=%s%s walk=%.2f/%.2f s complete=%s latched=%s worst_sensor_age=%lld ms"
-              " action_age=%lld ms tilt=%.1f deg observe_only=%s%s%s",
+              " action_age=%lld ms tilt=%.1f deg observe_only=%s%s",
               mode_name, policy_note.c_str(),
               elapsed, total, (joint_default_runner_ != nullptr && joint_default_runner_->joint_default_complete()) ? "yes" : "no",
               safety_.latched() ? safety_.reason().c_str() : "no", age_us < 0 ? -1 : age_us / 1000,
-              action_age_ms, safety_.tilt(), observe_only_ ? "yes" : "no", stale_note.c_str(),
-              velocity_guidance_note.c_str());
+              action_age_ms, safety_.tilt(), observe_only_ ? "yes" : "no", stale_note.c_str());
 }
 
 void HardwareRuntime::HandleKey(char key)
 {
-  if (menu_open_) {
-    HandleMenuKey(key);
-    return;
-  }
-  // Root-velocity guidance is modal while it is armed: w/a/s/d steer the goal and never reach
-  // the help/status switch below.  0/1 (stop) and 2 (JOINT_DEFAULT) stay outside the guard, so
-  // both always work; the mode is left with 0/1 or with 2.
-  {
-    x2::d5::VelocityGuidanceDirection direction = x2::d5::VelocityGuidanceDirection::FORWARD;
-    const VelocityGuidanceConsoleRoute route = RouteVelocityGuidanceConsoleKey(
-        velocity_guidance_prepared_.load(std::memory_order_acquire), key, &direction);
-    if (route != VelocityGuidanceConsoleRoute::NORMAL) {
-      SetVelocityGuidanceDirection(direction);
-      // 'a' is the arm prefix as well as the left key.  Opening the window here keeps a+3..a+8
-      // reachable while the mode is armed, so the operator can still leave through those paths.
-      if (route == VelocityGuidanceConsoleRoute::ARM_SET_DIRECTION) {
-        arm_pending_ = true;
-        arm_pending_ms_ = NowUs() / 1000LL;
-      }
-      return;
-    }
-  }
   // Arm-modifier for the standing policy: 'a' followed by '3' within the window
   // (design section 9.2). Square alone / bare 3 does nothing.
   const long long now_ms = NowUs() / 1000LL;
@@ -374,8 +193,8 @@ void HardwareRuntime::HandleKey(char key)
   if (arm_pending_ && now_ms - arm_pending_ms_ <= static_cast<long long>(cfg_.safety.arm_window_ms)) {
     // Arm-modified family keys.  Every registered family answers for its own byte (plan R7), so
     // a new family claims its key in its own file and needs no edit here; this loop only
-    // dispatches the effects for the family that claimed the byte.  It runs before the mode and
-    // menu keys below because a registered family's byte is its own.
+    // dispatches the effects for the family that claimed the byte.  It runs before the mode keys
+    // below because a registered family's byte is its own.
     // The family of the loaded policy, reported to every host so a shared arm byte reaches only
     // the host that owns the selected bundle.  A velocity selection whose export ends with a ball
     // term - either tennis layout, `ball_pos` (105 wide) or `ball_hist_pelvis` (112 wide) - is the
@@ -412,21 +231,6 @@ void HardwareRuntime::HandleKey(char key)
     if (key == '6') {
       arm_pending_ = false;
       RequestTrackingPolicy(/*with_recovery=*/true);
-      return;
-    }
-    if (key == '7') {
-      arm_pending_ = false;
-      RequestDiffusionBootstrap();
-      return;
-    }
-    if (key == '8') {
-      arm_pending_ = false;
-      OpenGuidanceReferenceMenu();
-      return;
-    }
-    if (key == '9') {
-      arm_pending_ = false;
-      RequestVelocityGuidance();
       return;
     }
     if (key != 'a' && key != 'A') arm_pending_ = false;
@@ -508,9 +312,9 @@ void HardwareRuntime::KeyboardLoop()
       }
       // Arrow keys are an operator velocity intent, not console keys.  One arrow is three bytes
       // (`ESC [ A` or `ESC O A`), so a byte that starts or continues a sequence is consumed here
-      // and never reaches the command switch.  A menu that is open owns the keyboard, and the
-      // source drops its own partial prefix after 40 ms, so nothing is swallowed for longer.
-      if (keyboard_twist_source_ != nullptr && !menu_open_) {
+      // and never reaches the command switch.  The source drops its own partial prefix after
+      // 40 ms, so nothing is swallowed for longer.
+      if (keyboard_twist_source_ != nullptr) {
         const std::int64_t now_ns = x2::detail::MonotonicNowUs() * 1000;
         const bool pending = keyboard_twist_source_->WantsByte(now_ns);
         keyboard_twist_source_->OnByte(ch, now_ns);

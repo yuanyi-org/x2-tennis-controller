@@ -16,7 +16,6 @@
 #include "x2_rl_deploy_controller/ort_policy_engine.h"
 #include "x2_rl_deploy_controller/x2_kinematics.h"
 #include "x2_rl_deploy_controller/frame_timing.h"
-#include "x2_rl_deploy_controller/diffusion_velocity_guidance.h"
 #include "x2_rl_deploy_controller/detail/hardware_runtime_internal.h"
 
 #include <onnxruntime_cxx_api.h>
@@ -55,7 +54,6 @@ using x2::detail::kMetadataJointCount;
 using x2::detail::kReceiveDiagPeriodUs;
 using x2::detail::TiltFromQuat;
 using x2::detail::SteadyUs;
-using x2::detail::JointDefaultPoseMatches;
 
 long long HardwareRuntime::NowUs() { return SteadyUs(); }
 
@@ -106,7 +104,7 @@ HardwareRuntime::HardwareRuntime(const std::string &node_name, const std::string
         cfg_.vendor_tracking.motion.frames_per_tick = selected.frames_per_tick;
         cfg_.tracking.path.clear();
       } else {
-        // A VAE bundle is loaded from its own resolved payload. Clearing both legacy slots
+        // A bundle policy is loaded from its own resolved payload. Clearing both legacy slots
         // keeps the base config's leftover single-ONNX paths from loading a second policy.
         cfg_.tracking.path.clear();
         cfg_.vendor_tracking.path.clear();
@@ -199,12 +197,6 @@ HardwareRuntime::HardwareRuntime(const std::string &node_name, const std::string
     }
     vendor_tracking_configured_ = true;
   }
-  if (selected_policy_spec_.family == PolicyFamily::VAE_TRACKING) {
-    // The named VAE bundle replaces both single-ONNX slots: a legacy tracking_policy block in
-    // the base config must never be loaded (and could not be, after the clear above).
-    if (!LoadVaePolicy()) throw std::runtime_error("VAE tracking policy failed to load or validate");
-    vae_configured_ = true;
-  }
 
   ConstructRuntime();
 }
@@ -222,12 +214,6 @@ void HardwareRuntime::ConstructRuntime()
   }
   if (vendor_tracking_configured_) {
     vendor_tracking_pipeline_params_ = BuildPipelineParams(vendor_tracking_metadata_.joint_names);
-  }
-  if (vae_configured_) {
-    vae_pipeline_params_ = BuildPipelineParams(vae_metadata_.joint_names);
-  }
-  if (diffusion_configured_) {
-    diffusion_pipeline_params_ = BuildPipelineParams(diffusion_metadata_.joint_names);
   }
   if (joint_pose_configured_) {
     // The pipeline parameters depend on the robot model and the native profile, which are built
@@ -249,12 +235,6 @@ void HardwareRuntime::ConstructRuntime()
   if (vendor_tracking_configured_) {
     max_obs_size_ = std::max<long long>(max_obs_size_, VendorTrackingAdapter::ObsSize(
                                                             static_cast<int>(vendor_tracking_metadata_.joint_names.size())));
-  }
-  if (vae_configured_) {
-    max_obs_size_ = std::max<long long>(max_obs_size_, vae_bundle_.contract.conditioning_dim);
-  }
-  if (diffusion_configured_) {
-    max_obs_size_ = std::max<long long>(max_obs_size_, diffusion_metadata_.joint_names.size());
   }
   if (joint_pose_configured_) {
     max_obs_size_ = std::max<long long>(max_obs_size_, joint_pose_payload_.contract.observation_dim);
@@ -288,7 +268,6 @@ void HardwareRuntime::ConstructRuntime()
   // The previous-action history is the raw action, `PolicyActionWidth` values wide; the adapter
   // refuses an observation whose history is the wrong width, so it is sized from the export too.
   prev_action_ = Eigen::VectorXf::Zero(PolicyActionWidth(metadata_));
-  obs_snapshot_ = Eigen::VectorXf::Zero(standing_obs_width);
 
   // --- evidence ----------------------------------------------------------------------
   {
@@ -390,96 +369,6 @@ void HardwareRuntime::ConstructRuntime()
     evidence_.SetManifestField("vendor_tracking_gain_multiplier", std::to_string(cfg_.vendor_tracking.gain_multiplier));
     evidence_.SetManifestField("vendor_tracking_end_frame", std::to_string(vendor_tracking_end_frame_));
   }
-  if (vae_configured_) {
-    evidence_.SetManifestField("vae_policy_name", vae_policy_name_);
-    evidence_.SetManifestField("vae_descriptor_sha256", vae_bundle_.descriptor_sha256);
-    evidence_.SetManifestField("vae_encoder_sha256", vae_bundle_.encoder_sha256);
-    evidence_.SetManifestField("vae_decoder_sha256", vae_bundle_.decoder_sha256);
-    evidence_.SetManifestField("vae_model_id", vae_bundle_.contract.model_id);
-    // The member-specific identity (contract id/sha, motion and parity sha, clip length,
-    // endpoint and anchor) is published through the same helper every engagement uses, so a
-    // committed member can never leave the manifest on the startup member's identity.
-    const VaeMemberPayload *initial_member = vae_bundle_.SelectedMember(0);
-    if (initial_member != nullptr) PublishVaeMemberManifest(*initial_member);
-    evidence_.SetManifestField("vae_gain_source", selected_policy_spec_.gain_source);
-    evidence_.SetManifestField("vae_gain_multiplier", std::to_string(selected_policy_spec_.effective_gain_multiplier));
-    // The pre-RL JOINT_DEFAULT preparation is shared with the standing lane (pose from the
-    // standing joint_default block, gains from the measured native profile). State both
-    // sources explicitly and check the pose against the bundle's nominal pose: engagement is
-    // refused on a mismatch instead of silently starting from a different posture.
-    evidence_.SetManifestField("vae_joint_default_pose_source", cfg_.joint_default.pose_source);
-    evidence_.SetManifestField("vae_joint_default_gain_source", cfg_.joint_default.gain_source);
-    std::string jd_error;
-    if (ValidateVaeJointDefaultCompatibility(&jd_error)) {
-      evidence_.SetManifestField("vae_joint_default_compatible", "true");
-    } else {
-      evidence_.SetManifestField("vae_joint_default_compatible", "false");
-      evidence_.SetManifestField("vae_joint_default_detail", jd_error);
-      RCLCPP_WARN(this->get_logger(), "[VAE] JOINT_DEFAULT preparation does not match the bundle: %s", jd_error.c_str());
-    }
-  }
-  if (diffusion_configured_) {
-    // The closure, decoder and persistent planner worker are all preloaded before any thread
-    // starts.  A later a+7 only opens the live snapshot and initializes the owner lifecycle.
-    const x2::d5::DiffusionBundleContract &d5_contract = diffusion_payload_.contract;
-    evidence_.SetManifestField("diffusion_policy_name", diffusion_policy_name_);
-    evidence_.SetManifestField("diffusion_descriptor_sha256", diffusion_policy_model_sha256_);
-    evidence_.SetManifestField("diffusion_bootstrap_member", d5_contract.bootstrap_member);
-    evidence_.SetManifestField("diffusion_reference_frames",
-                               std::to_string(diffusion_payload_.bootstrap_vae.motion.frame_count()));
-    evidence_.SetManifestField("diffusion_state_source",
-                               diffusion_hardware_state_ ? "hardware_root_state" : "simulator_snapshot");
-    evidence_.SetManifestField("diffusion_snapshot_path",
-                               diffusion_hardware_state_ ? "none" : cfg_.sim.diffusion.snapshot_path);
-    evidence_.SetManifestField("diffusion_segment_id", diffusion_lane_config_.segment_id);
-    evidence_.SetManifestField("diffusion_history_init",
-                               diffusion_hardware_state_ ? "zero_fill" : cfg_.sim.diffusion.history_init);
-    evidence_.SetManifestField("diffusion_zero_fill_history",
-                               diffusion_lane_config_.zero_fill_history ? "true" : "false");
-    evidence_.SetManifestField("diffusion_history_injection",
-                               diffusion_lane_config_.history_injection ? "true" : "false");
-    evidence_.SetManifestField("diffusion_history_start_frame",
-                               std::to_string(diffusion_lane_config_.history_start_frame));
-    evidence_.SetManifestField("diffusion_history_state_source",
-                               diffusion_lane_config_.injection_state_from_reference ? "reference"
-                                                                                    : "measured");
-    evidence_.SetManifestField("diffusion_current_state_source",
-                               diffusion_lane_config_.current_state_from_reference ? "reference"
-                                                                                   : "measured");
-    evidence_.SetManifestField("diffusion_noise_fill_history",
-                               diffusion_lane_config_.noise_fill_history ? "true" : "false");
-    evidence_.SetManifestField("diffusion_denoise_delay_ms",
-                               std::to_string(diffusion_lane_config_.denoise_delay_ms));
-    evidence_.SetManifestField("diffusion_phase_selection",
-                               diffusion_lane_config_.phase_selection ? "true" : "false");
-    evidence_.SetManifestField("diffusion_pose_error_weights",
-                               std::to_string(diffusion_lane_config_.pose_error_body_weight) + "/" +
-                                   std::to_string(diffusion_lane_config_.pose_error_root_weight) + "/" +
-                                   std::to_string(diffusion_lane_config_.pose_error_orientation_weight));
-    evidence_.SetManifestField("diffusion_planner_worker", diffusion_lane_config_.planner_worker_executable);
-    evidence_.SetManifestField("diffusion_denoiser_execution_provider",
-                               diffusion_lane_config_.denoiser_execution_provider.name);
-    evidence_.SetManifestField("diffusion_gain_source", selected_policy_spec_.gain_source);
-    evidence_.SetManifestField("diffusion_gain_multiplier",
-                               std::to_string(selected_policy_spec_.effective_gain_multiplier));
-    std::string d5_jd_error;
-    if (JointDefaultPoseMatches(metadata_, params_, diffusion_payload_.bootstrap_vae.contract, "D5", &d5_jd_error)) {
-      evidence_.SetManifestField("diffusion_joint_default_compatible", "true");
-    } else {
-      evidence_.SetManifestField("diffusion_joint_default_compatible", "false");
-      evidence_.SetManifestField("diffusion_joint_default_detail", d5_jd_error);
-      RCLCPP_WARN(this->get_logger(), "[D5] JOINT_DEFAULT preparation does not match the bundle: %s",
-                  d5_jd_error.c_str());
-    }
-  }
-  PublishVelocityGuidanceManifest();
-  if (diffusion_configured_) {
-    std::string preload_error;
-    if (!PreloadDiffusionLane(&preload_error)) {
-      throw std::runtime_error("D5 startup preload failed: " + preload_error);
-    }
-    evidence_.SetManifestField("diffusion_startup_preloaded", "true");
-  }
   // Recovery configuration (sim-only automatic handover). Must be configured after
   // Recovery configuration:
   //   1. Auto-detect the tracking policy's motion end frame by probing the ONNX model
@@ -575,14 +464,9 @@ void HardwareRuntime::ConstructRuntime()
       {"standing_model_sha256", standing_policy_model_sha256_},
       {"tracking_model_sha256", tracking_policy_model_sha256_},
       {"vendor_model_sha256", vendor_policy_model_sha256_},
-      {"vae_encoder_sha256", vae_bundle_.encoder_sha256},
-      {"vae_decoder_sha256", vae_bundle_.decoder_sha256},
-      {"vae_contract_sha256", vae_bundle_.contract_sha256},
-      {"vae_model_id", vae_bundle_.contract.model_id},
       {"standing_policy_contract", standing_policy_contract_json_},
       {"tracking_policy_contract", tracking_policy_contract_json_},
       {"vendor_policy_contract", vendor_policy_contract_json_},
-      {"vae_policy_contract", vae_policy_contract_json_},
       {"normalization", "observation is exact float32 adapter output before embedded ONNX normalization"},
       {"schema", "x2_inference_trace_v2"}
     };
@@ -612,44 +496,6 @@ void HardwareRuntime::ConstructRuntime()
     evidence_.Event("observe_only_assert", "no command publishers constructed");
   }
 
-  // --- measured root state (Stage A/B/C) ----------------------------------------------
-  // Only a config that declares hardware.root_state creates the subscription.  The provider
-  // validates each sample and refuses with a reason.  A D5 launch whose configuration declares
-  // this block reads its complete D5 world state from it (see AdoptDiffusionPolicy); every other
-  // launch keeps the Stage-A evidence behaviour and reads no policy state from it.
-  if (cfg_.root_state.configured) {
-    x2::d5::HardwareRootStateConfig root_state_config;
-    root_state_config.configured = true;
-    root_state_config.odometry_topic = cfg_.root_state.topic;
-    root_state_config.diagnostics_topic = cfg_.root_state.diagnostics_topic;
-    root_state_config.max_age_us = static_cast<x2::d5::MonotonicTimeUs>(cfg_.root_state.max_age_ms) * 1000;
-    // The readiness expiry of the 1 Hz diagnostics is the operator's declaration, not a hidden
-    // provider default: a config that asks for a shorter or longer window gets it.
-    root_state_config.max_diagnostics_age_us =
-        static_cast<x2::d5::MonotonicTimeUs>(cfg_.root_state.diagnostics_timeout_ms) * 1000;
-    root_state_config.require_ready = cfg_.root_state.require_ready;
-    root_state_provider_ = std::make_unique<x2::d5::HardwareStateProvider>(this, root_state_config);
-    evidence_.SetManifestField("root_state_topic", cfg_.root_state.topic);
-    evidence_.SetManifestField("root_state_max_age_ms", std::to_string(cfg_.root_state.max_age_ms));
-    evidence_.SetManifestField("root_state_diagnostics_timeout_ms",
-                               std::to_string(cfg_.root_state.diagnostics_timeout_ms));
-    evidence_.SetManifestField("root_state_require_ready", cfg_.root_state.require_ready ? "true" : "false");
-    // The complete measured world-state assembly of the D5 hardware source: the same staleness
-    // limit covers the IMU sensor age, the IMU-to-estimator coherence and every measured hinge.
-    x2::d5::HardwareWorldStateConfig world_state_config;
-    world_state_config.max_age_us =
-        static_cast<x2::d5::MonotonicTimeUs>(cfg_.root_state.max_age_ms) * 1000;
-    world_state_config.max_imu_skew_us = world_state_config.max_age_us;
-    hardware_world_state_.Configure(world_state_config);
-    ResetHardwareStateOrigin();
-    RCLCPP_INFO(this->get_logger(), "root state: subscribing to %s (max age %d ms, require_ready %s)",
-                cfg_.root_state.topic.c_str(), cfg_.root_state.max_age_ms,
-                cfg_.root_state.require_ready ? "true" : "false");
-  } else {
-    evidence_.SetManifestField("root_state_topic", "none");
-    evidence_.SetManifestField("root_state_diagnostics_timeout_ms", "none");
-  }
-
   // --- tennis ball estimate (Stage 2a) ------------------------------------------------
   // One factory and one manifest sink.  The block's `source:` selects the implementation - the
   // camera estimator (the default) or the motion-capture relay - and a config that omits the block
@@ -670,25 +516,12 @@ void HardwareRuntime::ConstructRuntime()
   }
   receive_debug_ = ReceiveDebug::Create(receive_diag_, cfg_.evidence.dir);
   // X2_DEBUG=1 opens the shared debug file once, before any thread starts, and prints its path
-  // once.  The per-frame line and the D5 ownership counter line are written to this file, so an
+  // once.  The per-frame line is written to this file, so an
   // operator run needs no shell redirection and the console stays readable.
   if (x2::frame_timing::DebugEnabled()) {
     if (x2::frame_timing::debug_file().Open(cfg_.evidence.dir, "x2-debug")) {
-      RCLCPP_INFO(this->get_logger(), "X2_DEBUG=1: frame timing and D5 counters -> %s",
+      RCLCPP_INFO(this->get_logger(), "X2_DEBUG=1: frame timing -> %s",
                   x2::frame_timing::debug_file().path.c_str());
-      // The two-column phase trace is opened unconditionally with the debug file: it is the file
-      // an operator plots, so its name is stated on the console as well.
-      if (x2::frame_timing::phase_trace_file().Open(cfg_.evidence.dir, "x2-phase-trace", ".csv")) {
-        static const char kPhaseTraceHeader[] = "control_frame,reference_frame,measured_frame\n";
-        x2::frame_timing::phase_trace_file().Write(kPhaseTraceHeader,
-                                                   static_cast<int>(sizeof(kPhaseTraceHeader) - 1));
-        RCLCPP_INFO(this->get_logger(),
-                    "X2_DEBUG=1: phase trace (control frame, reference frame, measured frame) -> %s",
-                    x2::frame_timing::phase_trace_file().path.c_str());
-      } else {
-        RCLCPP_WARN(this->get_logger(), "X2_DEBUG=1 but the phase trace could not be created in %s",
-                    cfg_.evidence.dir.c_str());
-      }
     } else {
       RCLCPP_WARN(this->get_logger(), "X2_DEBUG=1 but the debug file could not be created in %s",
                   cfg_.evidence.dir.c_str());
@@ -747,35 +580,14 @@ void HardwareRuntime::Spin()
 HardwareRuntime::~HardwareRuntime()
 {
   StopThreads();
-  // Destroy manager-owned runners before the retained D5 lane. The production D5 backend
-  // borrows this lane so its exact-cleanup callback remains valid during runner destruction.
   policy_manager_.reset();
   sim_release_listener_.reset();
-  // Backstop for the exact worker reap: Shutdown usually did it already, and Release is
-  // idempotent.  Nothing is fabricated if it fails here.
-  if (diffusion_configured_ && diffusion_lane_ != nullptr) {
-    std::string cleanup_error;
-    if (!diffusion_lane_->Release(&cleanup_error)) {
-      std::fprintf(stderr, "D5 planner worker cleanup unconfirmed: %s\n", cleanup_error.c_str());
-    }
-  }
 }
 
 void HardwareRuntime::Shutdown()
 {
   if (shutdown_done_.exchange(true)) return;
   StopThreads();
-  // Exact planner-worker cleanup before the evidence is finalized: the D5 lane suppresses
-  // dispatch and then terminates/reaps its own child.  A failed cleanup is reported, never
-  // fabricated as success.
-  if (diffusion_configured_ && diffusion_lane_ != nullptr) {
-    std::string cleanup_error;
-    const bool cleaned = diffusion_lane_->Release(&cleanup_error);
-    evidence_.SetManifestField("diffusion_cleanup_confirmed", cleaned ? "true" : "false");
-    if (!cleaned) {
-      RCLCPP_ERROR(this->get_logger(), "D5 planner worker cleanup unconfirmed: %s", cleanup_error.c_str());
-    }
-  }
   inference_trace_.Finalize();
   if (cfg_.diagnostic_trace.enabled) {
     evidence_.SetManifestField("diagnostic_trace_status", inference_trace_.status());
@@ -799,9 +611,6 @@ const PolicyMetadata &HardwareRuntime::ActiveMetadata() const
   switch (active_policy_.load()) {
     case ActivePolicy::TRACKING: return tracking_metadata_;
     case ActivePolicy::VENDOR_TRACKING: return vendor_tracking_metadata_;
-    case ActivePolicy::VAE_TRACKING: return vae_metadata_;
-    case ActivePolicy::DIFFUSION_TRACKING: return diffusion_metadata_;
-    case ActivePolicy::FLOW_TRACKING: return diffusion_metadata_;
     case ActivePolicy::JOINT_POSE_TRACKING: return joint_pose_metadata_;
     case ActivePolicy::STANDING: return metadata_;
     // The tennis family IS the velocity policy over a tennis layout (105 wide with `ball_pos`, 112
@@ -814,14 +623,8 @@ const PolicyMetadata &HardwareRuntime::ActiveMetadata() const
 
 double HardwareRuntime::ActiveGainMultiplier() const
 {
-  // The D5 family is named-only and carries its own contract gains: the resolved experiment
-  // gain is the pipeline multiplier, exactly as for the other named bundles. No new gain
-  // semantics and no standing-gain substitution.
-  if (ActiveIsPlanLane(active_policy_.load())) {
-    return selected_policy_spec_.effective_gain_multiplier;
-  }
   if (active_policy_.load() == ActivePolicy::JOINT_POSE_TRACKING) {
-    // A named bundle whose own contract supplies the gains, exactly like the D5 families.
+    // A named bundle whose own contract supplies the gains.
     return selected_policy_spec_.effective_gain_multiplier;
   }
   if (active_policy_.load() == ActivePolicy::TENNIS) {
@@ -837,8 +640,8 @@ double HardwareRuntime::ActiveGainMultiplier() const
 
 bool HardwareRuntime::ActiveIsMotionPolicy() const
 {
-  return active_policy_.load() == ActivePolicy::TRACKING || active_policy_.load() == ActivePolicy::VENDOR_TRACKING ||
-         active_policy_.load() == ActivePolicy::VAE_TRACKING || ActiveIsPlanLane(active_policy_.load()) ||
+  return active_policy_.load() == ActivePolicy::TRACKING ||
+         active_policy_.load() == ActivePolicy::VENDOR_TRACKING ||
          active_policy_.load() == ActivePolicy::JOINT_POSE_TRACKING;
 }
 
@@ -858,9 +661,6 @@ void HardwareRuntime::TickManager()
     ActivePolicy policy = ActivePolicy::STANDING;
     if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::TRACKING) policy = ActivePolicy::TRACKING;
     else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::VENDOR_TRACKING) policy = ActivePolicy::VENDOR_TRACKING;
-    else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::VAE_TRACKING) policy = ActivePolicy::VAE_TRACKING;
-    else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::DIFFUSION_TRACKING) policy = ActivePolicy::DIFFUSION_TRACKING;
-    else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::FLOW_TRACKING) policy = ActivePolicy::FLOW_TRACKING;
     else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::JOINT_POSE_TRACKING) policy = ActivePolicy::JOINT_POSE_TRACKING;
     else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::TENNIS) policy = ActivePolicy::TENNIS;
     // Coherent evidence record: the owner is selected POST-tick (ownership is already committed),
@@ -892,53 +692,8 @@ void HardwareRuntime::TickManager()
                 policy_manager_->owner().c_str(),
                 static_cast<long long>(policy_manager_->generation()));
   }
-  // A committed D5 owner, or a manager latch, ends the D5 handover observation window.
-  if (policy_manager_->latched() ||
-      PolicyFamilyIdFromOwner(policy_manager_->owner()) == PolicyFamilyId::DIFFUSION_TRACKING ||
-      PolicyFamilyIdFromOwner(policy_manager_->owner()) == PolicyFamilyId::FLOW_TRACKING) {
-    diffusion_warm_pending_.store(false, std::memory_order_release);
-  } else if (diffusion_warm_pending_.load(std::memory_order_acquire) &&
-             (diffusion_runner_ != nullptr || flow_runner_ != nullptr)) {
-    // Bounded diagnostic: the manager quarantines a warming successor silently and keeps the
-    // predecessor, so without this line the internal reason never reaches any log.  Every value
-    // below already existed; nothing new is measured or changed.
-    static long long last_d5_diag_ms = -1;
-    const long long now_ms = NowUs() / 1000LL;
-    if (last_d5_diag_ms < 0 || now_ms - last_d5_diag_ms >= 1000) {
-      last_d5_diag_ms = now_ms;
-      bool observation_valid = false;
-      std::string observation_error;
-      {
-        std::lock_guard<std::mutex> olock(manager_observation_mutex_);
-        observation_valid = manager_diffusion_observation_valid_;
-        observation_error = manager_diffusion_observation_error_;
-      }
-      const std::string warming = policy_manager_->warming_runner();
-      const PlanRunner *plan_runner =
-          diffusion_runner_ != nullptr ? static_cast<const PlanRunner *>(diffusion_runner_)
-                                       : static_cast<const PlanRunner *>(flow_runner_);
-      const PolicyFamilyId plan_family = PolicyFamilyIdFromCatalog(selected_policy_spec_.family);
-      std::string faults;
-      for (const FaultRecord& record : policy_manager_->fault_records()) {
-        faults += "{" + record.runner + ":" + record.reason + "}";
-      }
-      RCLCPP_INFO(this->get_logger(),
-                  "[D5-diag] owner=%s gen=%lld warming=%s warming_state=%d runner[%s] "
-                  "obs_valid=%d obs_error=\"%s\" faults=%zu%s",
-                  policy_manager_->owner().c_str(),
-                  static_cast<long long>(policy_manager_->generation()),
-                  warming.empty() ? "-" : warming.c_str(),
-                  static_cast<int>(policy_manager_->state(PolicyFamilyOwnerName(plan_family))),
-                  plan_runner != nullptr ? plan_runner->Diagnostic().c_str() : "-",
-                  observation_valid ? 1 : 0,
-                  observation_error.c_str(), policy_manager_->fault_records().size(), faults.c_str());
-    }
-  }
   if (policy_manager_->latched() && !safety_.latched()) {
     EnterLatchedDamping("policy_manager", result.refusal.empty() ? "manager latched" : result.refusal);
-  }
-  if (diffusion_lane_ != nullptr && diffusion_lane_->reset_detected() && !safety_.latched()) {
-    HandleDiffusionReset();
   }
   SyncActivePolicyFromManager();
 }
@@ -987,25 +742,9 @@ bool HardwareRuntime::RequestManagerOwnership(const std::string& runner_id,
     if (error != nullptr) *error = local_error;
     return false;
   }
-  {
-    std::lock_guard<std::mutex> observation_lock(manager_observation_mutex_);
-    if (PolicyFamilyIdFromOwner(runner_id) == PolicyFamilyId::VAE_TRACKING) manager_vae_observation_valid_ = false;
-    if (PolicyFamilyIdFromOwner(runner_id) == PolicyFamilyId::DIFFUSION_TRACKING ||
-        PolicyFamilyIdFromOwner(runner_id) == PolicyFamilyId::FLOW_TRACKING) {
-      manager_diffusion_observation_valid_ = false;
-    }
-  }
   if (!policy_manager_->Warm(runner_id, &local_error)) {
     if (error != nullptr) *error = local_error;
     return false;
-  }
-  // A manager handover to anything but the plan lane closes the a+9 console: its modal keys
-  // belong to the engagement that has just ended.  The plan lane itself keeps the console armed
-  // while its own preparation is in flight.
-  if (PolicyFamilyIdFromOwner(runner_id) != PolicyFamilyId::DIFFUSION_TRACKING &&
-      PolicyFamilyIdFromOwner(runner_id) != PolicyFamilyId::FLOW_TRACKING &&
-      velocity_guidance_prepared_.load(std::memory_order_acquire)) {
-    CloseVelocityGuidanceConsole((std::string("manager handover to ") + runner_id).c_str());
   }
   if (error != nullptr) error->clear();
   return true;
@@ -1018,16 +757,9 @@ void HardwareRuntime::SyncActivePolicyFromManager()
   if (owner == policy_family_owner::kStandingPolicy) active_policy_.store(ActivePolicy::STANDING);
   else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::TRACKING) active_policy_.store(ActivePolicy::TRACKING);
   else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::VENDOR_TRACKING) active_policy_.store(ActivePolicy::VENDOR_TRACKING);
-  else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::VAE_TRACKING) active_policy_.store(ActivePolicy::VAE_TRACKING);
-  else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::DIFFUSION_TRACKING) active_policy_.store(ActivePolicy::DIFFUSION_TRACKING);
-  else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::FLOW_TRACKING) active_policy_.store(ActivePolicy::FLOW_TRACKING);
   else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::JOINT_POSE_TRACKING) active_policy_.store(ActivePolicy::JOINT_POSE_TRACKING);
   else if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::TENNIS) active_policy_.store(ActivePolicy::TENNIS);
   if (!owner.empty()) engagement_generation_.store(policy_manager_->generation());
-  if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::DIFFUSION_TRACKING ||
-      PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::FLOW_TRACKING) {
-    diffusion_warm_pending_.store(false, std::memory_order_release);
-  }
 }
 
 void HardwareRuntime::InferenceLoop()
@@ -1045,7 +777,6 @@ void HardwareRuntime::InferenceLoop()
     x2::frame_timing::frame().Begin();
     policy_manager_tick_.fetch_add(1, std::memory_order_acq_rel);
     if (receive_debug_) receive_debug_->Mark(ReceiveDebug::Inference, ReceiveDebug::Cycle);
-    ServiceDiffusionStartupRequest();
     x2::frame_timing::frame().Mark(x2::frame_timing::kService);
     // The measured-joint ring: one board copy per 50 Hz tick, at the top of the observation feed
     // and before any mode or lane branch, so it is full before an operator can engage.
@@ -1069,36 +800,6 @@ void HardwareRuntime::InferenceLoop()
     x2::frame_timing::frame().Mark(x2::frame_timing::kFeed);
     TickManager();
     x2::frame_timing::frame().Mark(x2::frame_timing::kManagerAfter);
-    // Hardware measured-state loss: the D5 world state of a hardware launch has no other source,
-    // so a lost state ends the engagement through the existing standing handover.  This runs
-    // after the manager tick and OUTSIDE the manager lock (RequestManagerOwnership takes it), and
-    // it never runs on a simulation launch, which keeps its own reset path above.
-    ServiceHardwareStateLoss();
-    // Guided handover, on the same thread that latches it (the manager tick drives the guided
-    // owner step) and outside the manager lock. The owner runtime already stopped building new
-    // requests at the endpoint; this only hands command ownership back to the standing policy,
-    // without a velocity gate and without clearing the guided fallback.  Two triggers: the clip ran
-    // out, or the pelvis tilt is past the rescue limit.  The second one fires anywhere in the clip
-    // and switches at once: the standing policy is the only controller that can still act, while
-    // holding the final reference row cannot reduce a tilt that is already past the limit.
-    if (GuidanceHandoverReady()) {
-      if (PostureRescueDueNow() && !diffusion_lane_->guidance_endpoint_reached()) {
-        const double handover_tilt_deg = safety_.tilt();
-        const double handover_limit_deg = EndpointHandoverTiltLimitDeg();
-        evidence_.Event("guidance_posture_handover",
-                        "tilt " + std::to_string(static_cast<int>(handover_tilt_deg * 10) / 10) +
-                            " deg exceeds the " + std::to_string(static_cast<int>(handover_limit_deg)) +
-                            " deg rescue limit; handing the command path to the standing policy "
-                            "before the clip ends");
-        RCLCPP_WARN(this->get_logger(),
-                    "[D5] pelvis tilt is %.1f deg (rescue limit %.0f deg): switching to the "
-                    "standing policy now instead of holding the reference",
-                    handover_tilt_deg, handover_limit_deg);
-        (void)ExecuteGuidanceEndpointHandover("posture rescue");
-      } else {
-        (void)ExecuteGuidanceEndpointHandover("guidance endpoint");
-      }
-    }
     x2::frame_timing::frame().Mark(x2::frame_timing::kPost);
 
     // Frame end.  All stages are already measured, so the single summary line is emitted here.
@@ -1116,10 +817,6 @@ void HardwareRuntime::InferenceLoop()
     }();
     static unsigned long long stdout_records = 0;
     static unsigned long long stdout_since_flush = 0;
-    static long long d5_next_us = 0;
-    static unsigned long long d5_ticks = 0;
-    static unsigned long long d5_accepted = 0;
-    static unsigned long long d5_prev_seq = 0;
     {
       x2::frame_timing::Frame& frame_timing = x2::frame_timing::frame();
       x2::frame_timing::DebugFile& debug = x2::frame_timing::debug_file();
@@ -1161,109 +858,6 @@ void HardwareRuntime::InferenceLoop()
             static_cast<double>(x2::frame_timing::NowUs() - write_begin_us) / 1000.0;
       }
 
-      // D5 ownership line, once per second, to the debug file only.  It states the quantity the
-      // CSV cannot: how many frames the lane owned and how many of them produced a NEW accepted
-      // command, next to the runner's own state counters.  Missing = owned frames with no new
-      // command, which is the cadence shortfall seen on hardware.
-      if (debug_on) {
-        unsigned long long seq_now = 0;
-        {
-          std::lock_guard<std::mutex> lock(inference_mutex_);
-          seq_now = latest_inference_.valid ? static_cast<unsigned long long>(latest_inference_.seq) : 0ULL;
-        }
-        const std::string owner = policy_manager_ ? policy_manager_->owner() : std::string("-");
-        const bool d5_owns = PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::DIFFUSION_TRACKING ||
-                             PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::FLOW_TRACKING;
-        if (d5_owns) {
-          ++d5_ticks;
-          if (d5_prev_seq != 0 && seq_now > d5_prev_seq) d5_accepted += seq_now - d5_prev_seq;
-          // One line per owned control frame: the frames since the engagement and the reference
-          // frame this tick plays.  A frozen reference shows as a flat second column while the
-          // first keeps rising.  The header line is written when the file is opened.
-          if (diffusion_lane_ != nullptr) {
-            x2::frame_timing::DebugFile& trace = x2::frame_timing::phase_trace_file();
-            if (trace.Writable()) {
-              char trace_line[64];
-              // Column 1 is the lane's own frame count since the engagement, NOT the `d5_ticks`
-              // counter: that counter restarts whenever the lane goes idle, which would make the
-              // plotted x-axis jump backwards.  All three columns share the engagement origin.
-              const int trace_length = std::snprintf(
-                  trace_line, sizeof(trace_line), "%llu,%llu,%d\n",
-                  static_cast<unsigned long long>(diffusion_lane_->control_frame()),
-                  static_cast<unsigned long long>(diffusion_lane_->reference_frame()),
-                  diffusion_lane_->measured_frame());
-              trace.Write(trace_line, trace_length);
-            }
-          }
-        }
-        d5_prev_seq = seq_now;
-        const long long now_us = x2::frame_timing::NowUs();
-        if (d5_next_us == 0) d5_next_us = now_us + 1000000;
-        if (now_us >= d5_next_us) {
-          d5_next_us = now_us + 1000000;
-          bool observation_valid = false;
-          std::string observation_error;
-          {
-            std::lock_guard<std::mutex> olock(manager_observation_mutex_);
-            observation_valid = manager_diffusion_observation_valid_;
-            observation_error = manager_diffusion_observation_error_;
-          }
-          const PlanRunner *owned_runner =
-              diffusion_runner_ != nullptr ? static_cast<const PlanRunner *>(diffusion_runner_)
-                                           : static_cast<const PlanRunner *>(flow_runner_);
-          const std::string runner =
-              owned_runner != nullptr ? owned_runner->Diagnostic() : std::string("absent");
-          char d5_line[2048];
-          const int d5_length = std::snprintf(
-              d5_line, sizeof(d5_line),
-              "[d5] t=%.3f owner=%s gen=%lld d5_ticks=%llu d5_accepted=%llu d5_missing=%lld "
-              "obs_valid=%d runner[%s] obs_error=\"%s\"\n",
-              this->now().seconds(), owner.c_str(),
-              policy_manager_ ? static_cast<long long>(policy_manager_->generation()) : -1LL,
-              d5_ticks, d5_accepted,
-              static_cast<long long>(d5_ticks) - static_cast<long long>(d5_accepted),
-              observation_valid ? 1 : 0, runner.c_str(), observation_error.c_str());
-        if (d5_ticks > 0 && diffusion_lane_ != nullptr && diffusion_lane_->active()) {
-          char curve_line[1024];
-          int offset = std::snprintf(curve_line, sizeof(curve_line), "[curve] i=%llu",
-                                     frame_timing.frame_index);
-          const auto& errors = diffusion_lane_->row_errors();
-          for (int row = 0; row < x2::d5::kPlanRows; ++row) {
-            offset += std::snprintf(curve_line + offset, sizeof(curve_line) - static_cast<std::size_t>(offset),
-                                    " %.5f", errors[static_cast<std::size_t>(row)]);
-            if (static_cast<std::size_t>(offset) + 16 >= sizeof(curve_line)) break;
-          }
-          offset += std::snprintf(curve_line + offset, sizeof(curve_line) - static_cast<std::size_t>(offset),
-                                  "\n");
-          debug.Write(curve_line, offset);
-        }
-          debug.Write(d5_line, d5_length);
-          d5_ticks = 0;
-          d5_accepted = 0;
-        }
-        // Closed-loop phase trace, one line per frame while the D5 lane is active.  `phase` is the
-        // absolute tick of the executed row, so `i - phase` is the accumulated lag of the
-        // reference timeline behind the wall-clock frame counter, and err_open is what the legacy
-        // one-row-per-tick mapping would have scored on the SAME measurement and plan.
-        if (diffusion_lane_ != nullptr && diffusion_lane_->active()) {
-          char phase_line[512];
-          const double* sel = diffusion_lane_->selected_components();
-          const double* nxt = diffusion_lane_->next_components();
-          const int phase_length = std::snprintf(
-              phase_line, sizeof(phase_line),
-              "[phase] i=%llu owner=%s row=%d decode_row=%d phase=%lld lead=%d err=%.4f err_match=%.4f "
-              "err_open=%.4f sel[root=%.4f ang=%.4f body=%.4f] next[root=%.4f ang=%.4f "
-              "body=%.4f] forced=%llu\n",
-              frame_timing.frame_index, policy_manager_ ? policy_manager_->owner().c_str() : "-",
-              diffusion_lane_->selected_row(), diffusion_lane_->decode_row(),
-              static_cast<long long>(diffusion_lane_->phase_tick()), diffusion_lane_->phase_lead(),
-              diffusion_lane_->selected_error(),
-              diffusion_lane_->matched_error(), diffusion_lane_->open_loop_error(), sel[0], sel[1],
-              sel[2], nxt[0], nxt[1], nxt[2],
-              static_cast<unsigned long long>(diffusion_lane_->phase_forced_advances()));
-          debug.Write(phase_line, phase_length);
-        }
-      }
     }
   }
 }
@@ -1484,10 +1078,6 @@ void HardwareRuntime::ControlLoop()
         evidence_.Event("latch", safety_.reason() + ": " + safety_.detail());
         mode_ = Mode::LATCHED_DAMPING;
       }
-      // A stop invalidates outstanding VAE requests: nothing after this point can be commanded
-      // from a request built before the stop.
-      InvalidateVaeRequests();
-      InvalidateDiffusionCommands();
       PublishDamping();
       // Only now, after the first damping dispatch, is the latch receive-path record written.
       if (latch_snapshot_pending) EmitReceiveDiagnostics(latch_snapshot, /*at_latch=*/true);
@@ -1498,17 +1088,6 @@ void HardwareRuntime::ControlLoop()
     // snapshot and composes the already accepted full-model command. No runner or manager lock
     // is taken on this path.
     if (mode_ == Mode::OBSERVE_ONLY) {
-      if (vae_configured_ && !vae_diagnostic_started_) {
-        std::string diagnostic_error;
-        if (!EnsureVaeObserveOnlySession(&diagnostic_error)) {
-          static long long last_diagnostic_warning_ms = -1;
-          if (last_diagnostic_warning_ms < 0 || now_ms - last_diagnostic_warning_ms > 2000) {
-            last_diagnostic_warning_ms = now_ms;
-            RCLCPP_WARN(this->get_logger(), "[observe-only] VAE manager session not ready: %s",
-                        diagnostic_error.c_str());
-          }
-        }
-      }
       // Observe-only has no command publishers and therefore never publishes a fabricated hold.
       continue;
     }
@@ -1580,8 +1159,6 @@ void HardwareRuntime::ControlLoop()
           const ActivePolicy active = active_policy_.load();
           if (active == ActivePolicy::TRACKING && RecoveryHandoverReady()) {
             (void)ExecuteRecoveryHandover();
-          } else if (active == ActivePolicy::VAE_TRACKING && VaeRecoveryHandoverReady()) {
-            (void)ExecuteVaeRecoveryHandover();
           }
         }
         break;

@@ -1110,9 +1110,9 @@ void ReadyStateClearsWhenPlanCoverageDrops()
   CHECK(fixture.manager.state("successor") == OwnershipState::kWarming);
 }
 
-void ManagerOwnershipReleaseListenerPreservesBothBranches()
+void ManagerOwnershipReleaseListenerReleasesOnFirstEvent()
 {
-  auto run_case = [](bool reference_family) {
+  auto run_case = []() {
     int release_writes = 0;
     SimHarnessReleaseListener listener(SimHarnessReleaseListenerOptions{
         true, false, [&release_writes]() {
@@ -1127,7 +1127,7 @@ void ManagerOwnershipReleaseListenerPreservesBothBranches()
     };
     PolicyManager manager(config);
     auto runner = std::make_unique<FakeRunner>("owner", "adapt", 1, 0);
-    runner->cadence_value.reference_family = reference_family;
+    runner->cadence_value.reference_family = false;
     runner->ready_signal = true;
     runner->plan_valid_until_tick = 10;
     std::string error;
@@ -1136,15 +1136,15 @@ void ManagerOwnershipReleaseListenerPreservesBothBranches()
     CHECK(manager.Warm("owner", &error));
     CHECK(manager.SetObservation("owner", GoodObservation("adapt", 1), &error));
     CHECK(manager.Tick(1).command_accepted);
-    CHECK_EQ(ownership_events, reference_family ? 1 : 2);
+    CHECK_EQ(ownership_events, 2);
     CHECK_EQ(release_writes, 1);
     CHECK(listener.release_attempted());
     CHECK(listener.release_succeeded());
   };
 
-  run_case(false);
+  run_case();
 
-  // The non-reference listener must also fire when the first evaluation has no candidate.  This
+  // The listener must also fire when the first evaluation has no candidate.  This
   // is the correction that prevents a PPO/vendor release from being delayed until acceptance.
   int release_without_candidate = 0;
   SimHarnessReleaseListener no_candidate_listener(SimHarnessReleaseListenerOptions{
@@ -1172,24 +1172,6 @@ void ManagerOwnershipReleaseListenerPreservesBothBranches()
   CHECK(!no_candidate_manager.Tick(1).command_accepted);
   CHECK(no_candidate_manager.owner().empty());
   CHECK_EQ(release_without_candidate, 1);
-
-  // VAE/D5 branch: the same event carries reference_family=true and must be accepted-step due.
-  run_case(true);
-
-  int guarded_writes = 0;
-  SimHarnessReleaseListener guarded(SimHarnessReleaseListenerOptions{
-      true, false, [&guarded_writes]() {
-        ++guarded_writes;
-        return true;
-      }});
-  OwnershipChangeEvent vae_event;
-  vae_event.reference_family = true;
-  vae_event.unique_step_accepted = false;
-  CHECK(!guarded.OnOwnershipChange(vae_event));
-  CHECK_EQ(guarded_writes, 0);
-  vae_event.unique_step_accepted = true;
-  CHECK(guarded.OnOwnershipChange(vae_event));
-  CHECK_EQ(guarded_writes, 1);
 
   int hold_writes = 0;
   SimHarnessReleaseListener hold_listener(SimHarnessReleaseListenerOptions{
@@ -1279,7 +1261,7 @@ int main()
   AcceptanceCallbackThrowAbortsTickAndRepairsSlots();
   ReadyStateClearsWhenPlanCoverageDrops();
   CadenceAdmissionRejectsInvalidCadence();
-  ManagerOwnershipReleaseListenerPreservesBothBranches();
+  ManagerOwnershipReleaseListenerReleasesOnFirstEvent();
 
   if (failures == 0) {
     std::cout << "policy manager tests: all passed\n";

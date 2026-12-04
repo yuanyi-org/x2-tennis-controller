@@ -12,7 +12,6 @@
 #include "x2_rl_deploy_controller/ort_session_options.h"
 #include "x2_rl_deploy_controller/tracking_adapter.h"
 #include "x2_rl_deploy_controller/vendor_tracking_adapter.h"
-#include "x2_rl_deploy_controller/vae_tracking_adapter.h"
 #include "x2_rl_deploy_controller/velocity_adapter.h"
 
 #include <yaml-cpp/yaml.h>
@@ -70,19 +69,6 @@ class Sha256
 
 bool Fail(std::string *error, const std::string &text) { if (error) *error = text; return false; }
 
-/// Both D5 families are one closure and one lane: they differ only in the update rule the
-/// descriptor declares.  Every load, adoption, readiness and report site must treat them alike,
-/// so the family question has exactly one spelling here.
-bool IsDiffusionFamily(PolicyFamily family)
-{
-  return family == PolicyFamily::DIFFUSION_TRACKING || family == PolicyFamily::FLOW_TRACKING;
-}
-
-/// The verified closure of one D5 policy, from the payload member its family owns.
-const x2::d5::DiffusionBundlePayload &PlanBundle(const LoadedPolicy &loaded)
-{
-  return loaded.spec.family == PolicyFamily::FLOW_TRACKING ? loaded.flow : loaded.diffusion;
-}
 bool CpuSessionOptions(bool set_inter_op, Ort::SessionOptions *options, std::string *error)
 {
   OrtSessionOptionsConfig config;
@@ -140,159 +126,6 @@ bool AllFinite(const Ort::Value &value)
 std::vector<std::string> Split(const std::string &s)
 {
   std::vector<std::string> out; std::istringstream stream(s); std::string item; while(std::getline(stream,item,',')){ while(!item.empty() && std::isspace(static_cast<unsigned char>(item.front()))) item.erase(item.begin()); while(!item.empty() && std::isspace(static_cast<unsigned char>(item.back()))) item.pop_back(); if(!item.empty()) out.push_back(item); } return out;
-}
-bool ReadBytes(const std::string &path, std::vector<unsigned char> *bytes, std::string *hash, std::string *error) {
-  std::error_code ec; const auto size = std::filesystem::file_size(path, ec); if (ec || size == 0) return Fail(error, "bundle file is missing or empty: " + path);
-  const auto has_suffix = [&](const char *suffix) { const std::string value = path; const std::string ending = suffix; return value.size() >= ending.size() && value.compare(value.size() - ending.size(), ending.size(), ending) == 0; };
-  const uintmax_t bound = has_suffix("motion.json") ? 128ULL * 1024ULL * 1024ULL : (has_suffix(".onnx") ? 1024ULL * 1024ULL * 1024ULL : 16ULL * 1024ULL * 1024ULL);
-  if (size > bound) return Fail(error, "bundle file exceeds its bounded loader size: " + path);
-  return ReadModel(path, bytes, hash, error);
-}
-bool ScalarDouble(const YAML::Node &node, const std::string &where, double *value, std::string *error) {
-  if (!node || !node.IsScalar()) return Fail(error, where + " must be numeric");
-  try { *value = node.as<double>(); } catch (const YAML::Exception &) { return Fail(error, where + " must be numeric"); }
-  return std::isfinite(*value) ? true : Fail(error, where + " must be finite");
-}
-bool StrictYamlMap(const YAML::Node &node, const std::set<std::string> &allowed, const std::string &where, std::string *error) {
-  if (!node || !node.IsMap()) return Fail(error, where + " must be an object");
-  std::set<std::string> seen;
-  for (const auto &item : node) { if (!item.first.IsScalar()) return Fail(error, where + " has a non-string key"); const std::string key = item.first.as<std::string>(); if (!seen.insert(key).second) return Fail(error, where + " has duplicate field '" + key + "'"); if (!allowed.count(key)) return Fail(error, where + " has unknown field '" + key + "'"); }
-  return true;
-}
-bool HashMatches(const YAML::Node &node, const std::string &actual, const std::string &where, std::string *error) { if (!node || !node.IsScalar()) return Fail(error, where+" hash is missing"); std::string expected=node.as<std::string>(); std::transform(expected.begin(),expected.end(),expected.begin(),[](unsigned char c){return (char)std::tolower(c);}); if(expected!=actual)return Fail(error,where+" hash does not match bytes used at runtime"); return true; }
-bool VaeGraphSignature(Ort::Session *s, const std::string &role, const std::string &model, const std::string &contract, std::string *error) {
-  if (!s) return Fail(error, role + " graph session is null");
-  const auto input_names = Names(*s, true);
-  const auto output_names = Names(*s, false);
-  const std::map<std::string, std::string> metadata = Metadata(*s);
-  if (metadata.find("mjlab_model_id") == metadata.end() || metadata.at("mjlab_model_id") != model || metadata.find("mjlab_contract_id") == metadata.end() || metadata.at("mjlab_contract_id") != contract || metadata.find("mjlab_graph") == metadata.end() || metadata.at("mjlab_graph") != role) return Fail(error, role + " graph metadata model/contract/role signature mismatch");
-  if (role == "encoder") {
-    if (input_names != std::vector<std::string>{"reference"} || output_names != std::vector<std::string>{"latent"}) return Fail(error, "encoder graph names must be reference -> latent");
-    return FloatTensor(*s, 0, true, {1, 68}, error) && FloatTensor(*s, 0, false, {1, 32}, error);
-  }
-  if (input_names.size() != 2 || std::find(input_names.begin(), input_names.end(), "latent") == input_names.end() || std::find(input_names.begin(), input_names.end(), "conditioning") == input_names.end() || output_names != std::vector<std::string>{"actions"}) return Fail(error, "decoder graph names must be latent+conditioning -> actions");
-  const size_t latent_index = static_cast<size_t>(std::find(input_names.begin(), input_names.end(), "latent") - input_names.begin());
-  const size_t conditioning_index = static_cast<size_t>(std::find(input_names.begin(), input_names.end(), "conditioning") - input_names.begin());
-  return FloatTensor(*s, latent_index, true, {1, 32}, error) && FloatTensor(*s, conditioning_index, true, {1, 99}, error) && FloatTensor(*s, 0, false, {1, 31}, error);
-}
-bool LoadVae(LoadedPolicy *loaded, const ResolvedPolicySpec &spec, const HardwareConfig &config, const std::shared_ptr<Ort::Env> &env, std::string *error) {
-  if (config.command.inference_hz != 50) return Fail(error, "VAE tracking requires configured inference_hz=50");
-  if (spec.descriptor_path.empty() || spec.encoder_path.empty() || spec.decoder_path.empty()) return Fail(error, "VAE bundle paths are incomplete");
-  loaded->spec=spec; auto &p=loaded->vae;
-  if(!ReadBytes(spec.descriptor_path,&p.descriptor_bytes,&p.descriptor_sha256,error)||!ReadBytes(spec.encoder_path,&p.encoder_bytes,&p.encoder_sha256,error)||!ReadBytes(spec.decoder_path,&p.decoder_bytes,&p.decoder_sha256,error))return false;
-  YAML::Node d;try{d=YAML::Load(std::string(p.descriptor_bytes.begin(),p.descriptor_bytes.end()));}catch(const YAML::Exception&e){return Fail(error,std::string("cannot parse VAE descriptor: ")+e.what());}
-  if(!d.IsMap())return Fail(error,"VAE descriptor must be an object");
-  const int descriptor_version=d["version"].as<int>(0);
-  if(descriptor_version!=2&&descriptor_version!=3)return Fail(error,"invalid VAE descriptor version");
-  if(d["format"].as<std::string>("")!="mjlab-vae-tracking"||d["family"].as<std::string>("")!="vae_tracking")return Fail(error,"invalid VAE descriptor identity");
-  const std::string descriptor_id=d["policy_id"].as<std::string>(""); if(descriptor_id!=spec.name||d["model_id"].as<std::string>("").empty()||d["contract_id"].as<std::string>("").empty())return Fail(error,"VAE descriptor identity does not match selected name");
-  p.descriptor_version=descriptor_version;
-  // The student's graphs are shared across every member, so their metadata signature is the
-  // descriptor's cohort identity (model_id/contract_id at the top level); members carry their
-  // own contract/motion/parity per teacher.
-  auto same_descriptor_path=[&](const YAML::Node &entry,const std::string &resolved){ if(!entry.IsScalar())return false; std::error_code ec; const auto c=std::filesystem::weakly_canonical(std::filesystem::path(spec.store_directory)/entry.as<std::string>(),ec); return !ec&&c.string()==resolved; };
-  if(!same_descriptor_path(d["files"]["decoder.onnx"]["path"],spec.decoder_path)||!same_descriptor_path(d["files"]["encoder.onnx"]["path"],spec.encoder_path))return Fail(error,"VAE descriptor graph paths do not match resolved contained files");
-  if(!HashMatches(d["files"]["decoder.onnx"]["sha256"],p.decoder_sha256,"descriptor decoder.onnx",error)||!HashMatches(d["files"]["encoder.onnx"]["sha256"],p.encoder_sha256,"descriptor encoder.onnx",error))return false;
-  const std::string cohort_contract_id=d["contract_id"].as<std::string>();
-  const std::string cohort_model_id=d["model_id"].as<std::string>();
-  // Member file sources: one contract+motion+parity triple per teacher. Version 2 is the
-  // single-member case taken from the top-level files block.
-  struct MemberSource { std::string teacher_id, contract_path, motion_path, parity_path; };
-  std::vector<MemberSource> sources;
-  if (descriptor_version == 2) {
-    if (spec.contract_path.empty() || spec.motion_path.empty() || spec.parity_path.empty()) return Fail(error, "VAE bundle paths are incomplete");
-    if(!StrictYamlMap(d,{"contract_id","family","files","format","model_id","policy_id","version"},"VAE descriptor",error))return false;
-    if(!StrictYamlMap(d["files"],{"contract.json","decoder.onnx","encoder.onnx","motion.json","parity.json"},"VAE descriptor.files",error))return false;
-    for(const char*key:{"contract.json","decoder.onnx","encoder.onnx","motion.json","parity.json"})if(!StrictYamlMap(d["files"][key],{"path","sha256"},std::string("VAE descriptor.files.")+key,error))return false;
-    if(!same_descriptor_path(d["files"]["contract.json"]["path"],spec.contract_path)||!same_descriptor_path(d["files"]["motion.json"]["path"],spec.motion_path)||!same_descriptor_path(d["files"]["parity.json"]["path"],spec.parity_path))return Fail(error,"VAE descriptor paths do not match resolved contained files");
-    sources.push_back({"",spec.contract_path,spec.motion_path,spec.parity_path});
-  } else {
-    if(!StrictYamlMap(d,{"contract_id","family","files","format","members","model_id","policy_id","version"},"VAE descriptor",error))return false;
-    if(!StrictYamlMap(d["files"],{"decoder.onnx","encoder.onnx"},"VAE descriptor.files",error))return false;
-    for(const char*key:{"decoder.onnx","encoder.onnx"})if(!StrictYamlMap(d["files"][key],{"path","sha256"},std::string("VAE descriptor.files.")+key,error))return false;
-    const YAML::Node members=d["members"];
-    if(!members.IsSequence()||members.size()==0)return Fail(error,"VAE descriptor v3 requires a non-empty members list");
-    if(members.size()>256)return Fail(error,"VAE descriptor v3 admits at most 256 members");
-    std::set<std::string> seen_teacher_ids;
-    for(size_t i=0;i<members.size();++i){
-      const std::string where="VAE descriptor.members["+std::to_string(i)+"]";
-      if(!StrictYamlMap(members[i],{"contract_id","files","teacher_id"},where,error))return false;
-      if(!StrictYamlMap(members[i]["files"],{"contract.json","motion.json","parity.json"},where+".files",error))return false;
-      for(const char*key:{"contract.json","motion.json","parity.json"})if(!StrictYamlMap(members[i]["files"][key],{"path","sha256"},where+".files."+key,error))return false;
-      if(members[i]["teacher_id"].as<std::string>("").empty())return Fail(error,where+".teacher_id must not be empty");
-      if(!seen_teacher_ids.insert(members[i]["teacher_id"].as<std::string>()).second)return Fail(error,where+".teacher_id is duplicated in the members list");
-      MemberSource s{members[i]["teacher_id"].as<std::string>(),"","",""};
-      auto put=[&](const char*key,std::string MemberSource::*field){ std::error_code ec; const auto c=std::filesystem::weakly_canonical(std::filesystem::path(spec.store_directory)/members[i]["files"][key]["path"].as<std::string>(),ec); if(ec)return false; s.*field=c.string(); return true; };
-      if(!put("contract.json",&MemberSource::contract_path)||!put("motion.json",&MemberSource::motion_path)||!put("parity.json",&MemberSource::parity_path))return Fail(error,"VAE member file resolution failed");
-      sources.push_back(std::move(s));
-    }
-  }
-  // Shared graph construction and signature: one student, cohort identity.
-  try {
-    Ort::SessionOptions o;
-    std::string options_error;
-    if (!CpuSessionOptions(false, &o, &options_error)) return Fail(error, "VAE graph options failed: " + options_error);
-    p.contract.valid = true;
-    loaded->vae_encoder_session = std::make_unique<Ort::Session>(*env, p.encoder_bytes.data(), p.encoder_bytes.size(), o);
-    loaded->vae_decoder_session = std::make_unique<Ort::Session>(*env, p.decoder_bytes.data(), p.decoder_bytes.size(), o);
-  } catch(const Ort::Exception&e){return Fail(error,std::string("VAE graph load failed: ")+e.what());}
-  if(!VaeGraphSignature(loaded->vae_encoder_session.get(),"encoder",cohort_model_id,cohort_contract_id,error)||!VaeGraphSignature(loaded->vae_decoder_session.get(),"decoder",cohort_model_id,cohort_contract_id,error))return false;
-  // Load every member: contract, motion table and parity fixture, each hash-bound to the
-  // descriptor, and cross-checked against the shared student identity.
-  p.members.clear();
-  for (size_t index = 0; index < sources.size(); ++index) {
-    const MemberSource &s = sources[index];
-    VaeMemberPayload member;
-    member.teacher_id = s.teacher_id;
-    std::vector<unsigned char> contract_bytes, motion_bytes, parity_bytes;
-    std::string contract_sha, motion_sha, parity_sha;
-    if(!ReadBytes(s.contract_path,&contract_bytes,&contract_sha,error)||!ReadBytes(s.motion_path,&motion_bytes,&motion_sha,error)||!ReadBytes(s.parity_path,&parity_bytes,&parity_sha,error))return false;
-    const YAML::Node hash_node = descriptor_version == 2 ? d["files"] : d["members"][index]["files"];
-    if(!HashMatches(hash_node["contract.json"]["sha256"],contract_sha,"member contract.json",error)||!HashMatches(hash_node["motion.json"]["sha256"],motion_sha,"member motion.json",error)||!HashMatches(hash_node["parity.json"]["sha256"],parity_sha,"member parity.json",error))return false;
-    VaeDeploymentContract member_contract;
-    if (!ParseVaeDeploymentContract(std::string(contract_bytes.begin(), contract_bytes.end()), &member_contract, error)) return false;
-    member_contract.policy_id = descriptor_id;
-    if (member_contract.model_id != cohort_model_id) return Fail(error, "member " + std::to_string(index) + " contract model_id does not match the shared student");
-    if (descriptor_version == 2 && member_contract.contract_id != cohort_contract_id) return Fail(error, "VAE descriptor/contract identity mismatch");
-    if (descriptor_version == 3) {
-      const std::string declared_member_contract = d["members"][index]["contract_id"].as<std::string>("");
-      if (declared_member_contract.empty() || declared_member_contract != member_contract.contract_id) return Fail(error, "member " + std::to_string(index) + " contract_id does not match its contract.json");
-    }
-    if(!member.motion.Load(std::string(motion_bytes.begin(),motion_bytes.end()),member_contract.joint_names,error))return false;
-    // The member keeps its own contract: it is the only place the per-member identity
-    // (contract_id, endpoint, anchor, provenance) survives into the runtime.
-    member.contract=member_contract; member.contract_sha256=contract_sha;
-    member.motion_sha256=motion_sha; member.parity_sha256=parity_sha;
-    member.motion_frames=member.motion.frame_count(); member.motion_fps=member.motion.fps();
-    member.motion.set_teacher_id(s.teacher_id);
-    // Per-member parity identity: model must be the shared student, contract must be this
-    // member's own contract (v2) or the member's local contract id (v3), dtype float32.
-    {
-      YAML::Node member_parity;try{member_parity=YAML::Load(std::string(parity_bytes.begin(),parity_bytes.end()));}catch(const YAML::Exception&e){return Fail(error,std::string("cannot parse VAE parity fixture: ")+e.what());}
-      if(!member_parity.IsMap()||!member_parity["fixture"].IsMap())return Fail(error,"VAE parity fixture is not an object");
-      const YAML::Node mpf=member_parity["fixture"];
-      if(mpf["model_id"].as<std::string>("")!=cohort_model_id||mpf["contract_id"].as<std::string>("")!=member_contract.contract_id||mpf["dtype"].as<std::string>("")!="float32")return Fail(error,"VAE parity fixture identity or dtype mismatch (member "+std::to_string(index)+")");
-    }
-    p.members.push_back(std::move(member));
-    if (index == 0) {
-      p.contract = member_contract;
-      p.contract_bytes = contract_bytes; p.motion_bytes = motion_bytes; p.parity_bytes = parity_bytes;
-      p.contract_sha256 = contract_sha; p.motion_sha256 = motion_sha; p.parity_sha256 = parity_sha;
-      p.motion = p.members.back().motion;
-    }
-  }
-  if (p.members.empty()) return Fail(error, "VAE bundle has no members");
-  // Member 0's parity fixture runs end-to-end through the shared graphs (every member shares
-  // the same graph bytes, so one probe covers the graphs; per-member fixtures were already
-  // identity- and hash-checked above).
-  {
-    YAML::Node parity;try{parity=YAML::Load(std::string(p.parity_bytes.begin(),p.parity_bytes.end()));}catch(const YAML::Exception&e){return Fail(error,std::string("cannot parse VAE parity fixture: ")+e.what());}if(!parity.IsMap()||!parity["fixture"].IsMap())return Fail(error,"VAE parity fixture is not an object");const YAML::Node pf=parity["fixture"];
-    const std::string parity_contract = descriptor_version == 2 ? cohort_contract_id : p.contract.contract_id;
-    if(pf["model_id"].as<std::string>("")!=cohort_model_id||pf["contract_id"].as<std::string>("")!=parity_contract||pf["dtype"].as<std::string>("")!="float32")return Fail(error,"VAE parity fixture identity or dtype mismatch");
-    auto fixture=[&](const char*k,size_t n,std::vector<float>*out){const YAML::Node a=pf[k];if(!a.IsSequence()||a.size()!=1||!a[0].IsSequence()||a[0].size()!=n)return Fail(error,std::string("parity fixture ")+k+" has wrong dimensions");out->resize(n);for(size_t i=0;i<n;++i){double x;if(!ScalarDouble(a[0][i],std::string("parity.")+k+"["+std::to_string(i)+"]",&x,error))return false;const float converted = static_cast<float>(x); if (!std::isfinite(converted)) return Fail(error, std::string("parity.") + k + "[" + std::to_string(i) + "] overflows float32"); (*out)[i] = converted;}return true;};std::vector<float> ref,cond,expected_latent,expected_action;if(!fixture("reference",68,&ref)||!fixture("conditioning",99,&cond)||!fixture("expected_latent",32,&expected_latent)||!fixture("expected_action",31,&expected_action))return false;
-    try { auto mem=Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault); int64_t rs[]={1,68}, cs[]={1,99}, ls[]={1,32};auto rv=Ort::Value::CreateTensor<float>(mem,ref.data(),ref.size(),rs,2);const char*rin[]={"reference"};const char*rout[]={"latent"};auto z=loaded->vae_encoder_session->Run(Ort::RunOptions{nullptr},rin,&rv,1,rout,1);if(z.size()!=1||!ValidateActualFloatTensor(z[0],{1,32},"VAE encoder parity",error)||!AllFinite(z[0]))return Fail(error,"VAE encoder parity output invalid");const float *zdata=z[0].GetTensorData<float>();for(size_t i=0;i<expected_latent.size();++i)if(std::abs(zdata[i]-expected_latent[i])>1e-5f+1e-5f*std::abs(expected_latent[i]))return Fail(error,"VAE encoder parity mismatch");std::vector<float> latent(zdata,zdata+32);auto cv=Ort::Value::CreateTensor<float>(mem,cond.data(),cond.size(),cs,2);auto lv=Ort::Value::CreateTensor<float>(mem,latent.data(),latent.size(),ls,2);const char*din[]={"conditioning","latent"};Ort::Value vals[2]={std::move(cv),std::move(lv)};const char*dout[]={"actions"};auto a=loaded->vae_decoder_session->Run(Ort::RunOptions{nullptr},din,vals,2,dout,1);if(a.size()!=1||!ValidateActualFloatTensor(a[0],{1,31},"VAE decoder parity",error)||!AllFinite(a[0]))return Fail(error,"VAE decoder parity output invalid");const float *adata=a[0].GetTensorData<float>();for(size_t i=0;i<expected_action.size();++i)if(std::abs(adata[i]-expected_action[i])>1e-5f+1e-5f*std::abs(expected_action[i]))return Fail(error,"VAE decoder parity mismatch");}catch(const Ort::Exception&e){return Fail(error,std::string("VAE graph probe failed: ")+e.what());}
-  }
-  return true;
 }
 bool ValidateTracking(LoadedPolicy *loaded, std::string *error)
 { const auto &in=loaded->input_names; const auto &out=loaded->output_names;
@@ -556,33 +389,6 @@ bool LoadStandingOverridePolicy(const HardwareConfig &config,
 
 bool LoadResolvedPolicy(const ResolvedPolicySpec &spec, const HardwareConfig &config, const std::shared_ptr<Ort::Env> &environment, LoadedPolicy *loaded, std::string *error)
 {
-  if (IsDiffusionFamily(spec.family)) {
-    if (!loaded) return Fail(error, "loader requires an output for the diffusion bundle");
-    *loaded = LoadedPolicy{};
-    loaded->spec = spec;
-    if (spec.bundle_directory.empty() || spec.descriptor_path.empty()) {
-      return Fail(error, "diffusion bundle resolution did not name a descriptor inside its directory");
-    }
-    // The family needs one explicit measured-state declaration.  A simulation launch declares
-    // sim.diffusion; a hardware launch declares hardware.root_state plus the lane settings under
-    // hardware.diffusion.  Neither declaration authorises the other launch mode: the launch-mode
-    // gate in main.cc refuses the cross-use before rclcpp::init.
-    const DiffusionStateSource state_source = ClassifyDiffusionStateSource(
-        config.sim.configured && config.sim.diffusion.configured &&
-            !config.sim.diffusion.snapshot_path.empty(),
-        config.root_state.configured);
-    const std::string declaration_refusal =
-        DiffusionStateDeclarationRefusal(state_source, config.diffusion.configured);
-    if (!declaration_refusal.empty()) return Fail(error, declaration_refusal);
-    try {
-      x2::d5::DiffusionBundlePayload *bundle =
-          spec.family == PolicyFamily::FLOW_TRACKING ? &loaded->flow : &loaded->diffusion;
-      return x2::d5::LoadDiffusionBundleClosure(spec.descriptor_path, spec.bundle_directory, bundle, error);
-    } catch (const std::exception &exception) {
-      *loaded = LoadedPolicy{};
-      return Fail(error, "malformed diffusion bundle: " + std::string(exception.what()));
-    }
-  }
   if (spec.family == PolicyFamily::JOINT_POSE_TRACKING) {
     if (!loaded || !environment) return Fail(error, "loader requires output and ORT environment");
     *loaded = LoadedPolicy{};
@@ -615,16 +421,6 @@ bool LoadResolvedPolicy(const ResolvedPolicySpec &spec, const HardwareConfig &co
     } catch (const std::exception &exception) {
       *loaded = LoadedPolicy{};
       return Fail(error, "malformed joint-pose bundle: " + std::string(exception.what()));
-    }
-  }
-  if (spec.family == PolicyFamily::VAE_TRACKING) {
-    if (!loaded || !environment) return Fail(error,"loader requires output and ORT environment");
-    *loaded = LoadedPolicy{};
-    try {
-      return LoadVae(loaded, spec, config, environment, error);
-    } catch (const std::exception &exception) {
-      *loaded = LoadedPolicy{};
-      return Fail(error, "malformed VAE bundle: " + std::string(exception.what()));
     }
   }
   (void)config; if(!loaded || !environment) return Fail(error,"loader requires output and ORT environment"); *loaded=LoadedPolicy{}; loaded->spec=spec; std::string actual_hash; if(!ReadModel(spec.model_path,&loaded->model_bytes,&actual_hash,error)) return false; if(!spec.model_sha256.empty()&&spec.model_sha256!=actual_hash) return Fail(error,"model bytes changed after policy resolution"); loaded->spec.model_sha256=actual_hash;
@@ -678,10 +474,7 @@ bool PrepareControllerLaunch(const std::string &config_path, const std::string &
     auto selected = std::make_unique<LoadedPolicy>();
     if (!LoadResolvedPolicy(prepared->selected_policy_spec, prepared->config_load.config, prepared->environment, selected.get(), error)) return false;
     if (prepared->selected_policy_spec.family == PolicyFamily::TRACKING) prepared->tracking = std::move(selected);
-    else if (prepared->selected_policy_spec.family == PolicyFamily::VAE_TRACKING) prepared->vae = std::move(selected);
-    else if (prepared->selected_policy_spec.family == PolicyFamily::FLOW_TRACKING) prepared->flow = std::move(selected);
     else if (prepared->selected_policy_spec.family == PolicyFamily::JOINT_POSE_TRACKING) prepared->joint_pose = std::move(selected);
-    else if (IsDiffusionFamily(prepared->selected_policy_spec.family)) prepared->diffusion = std::move(selected);
     else prepared->vendor = std::move(selected);
   } else {
     std::vector<ResolvedPolicySpec> specs;
@@ -700,9 +493,6 @@ bool PrepareControllerLaunch(const std::string &config_path, const std::string &
   views.push_back(prepared->standing.get());
   if (prepared->tracking) views.push_back(prepared->tracking.get());
   if (prepared->vendor) views.push_back(prepared->vendor.get());
-  if (prepared->vae) views.push_back(prepared->vae.get());
-  if (prepared->diffusion) views.push_back(prepared->diffusion.get());
-  if (prepared->flow) views.push_back(prepared->flow.get());
   if (prepared->joint_pose) views.push_back(prepared->joint_pose.get());
   prepared->command_ready = ValidateLoadedPoliciesCommandReady(prepared->config_load.config, views,
                                                                  &prepared->command_reasons);
@@ -712,8 +502,6 @@ bool PrepareControllerLaunch(const std::string &config_path, const std::string &
 int LoadedPolicyObservationWidth(const LoadedPolicy &loaded)
 {
   if (loaded.spec.family == PolicyFamily::VELOCITY) return VelocityObservationWidth(loaded.metadata);
-  if (loaded.spec.family == PolicyFamily::VAE_TRACKING) return loaded.vae.contract.conditioning_dim;
-  if (IsDiffusionFamily(loaded.spec.family)) return PlanBundle(loaded).contract.conditioning_dim;
   if (loaded.spec.family == PolicyFamily::JOINT_POSE_TRACKING) return loaded.observation_plan.total_width();
   if (loaded.spec.family == PolicyFamily::TRACKING) return loaded.observation_plan.total_width();
   return VendorTrackingAdapter::ObsSize(static_cast<int>(loaded.metadata.joint_names.size()));
@@ -733,31 +521,6 @@ bool ValidateLoadedPoliciesCommandReady(const HardwareConfig &config,
   }
   for (const auto *policy : loaded) {
     if (policy == nullptr) continue;
-    if (IsDiffusionFamily(policy->spec.family)) {
-      // The D5 action contract's joint order is the command order; every joint must exist in
-      // the robot model exactly as for the VAE lane.  The measured-state declaration is a second
-      // gate, on the same shared rule as the resolver and the runtime.
-      const x2::d5::DiffusionBundlePayload &bundle = PlanBundle(*policy);
-      const DiffusionStateSource state_source = ClassifyDiffusionStateSource(
-          config.sim.configured && config.sim.diffusion.configured &&
-              !config.sim.diffusion.snapshot_path.empty(),
-          config.root_state.configured);
-      const std::string declaration_refusal =
-          DiffusionStateDeclarationRefusal(state_source, config.diffusion.configured);
-      if (!declaration_refusal.empty()) {
-        reasons->push_back("diffusion policy '" + policy->spec.name + "': " + declaration_refusal);
-      }
-      for (const auto &name : bundle.bootstrap_vae.contract.joint_names) {
-        if (!robot_joints.count(name)) reasons->push_back("diffusion policy '" + policy->spec.name + "' joint '" + name + "' is not in robot_model.h");
-      }
-      continue;
-    }
-    if (policy->spec.family == PolicyFamily::VAE_TRACKING) {
-      for (const auto &name : policy->vae.contract.joint_names) {
-        if (!robot_joints.count(name)) reasons->push_back("VAE policy '" + policy->spec.name + "' joint '" + name + "' is not in robot_model.h");
-      }
-      continue;
-    }
     for (const auto &name : policy->metadata.joint_names) {
       if (!robot_joints.count(name)) reasons->push_back("policy '" + policy->spec.name + "' joint '" + name + "' is not in robot_model.h");
     }
@@ -771,7 +534,6 @@ bool ValidateLoadedPoliciesCommandReady(const HardwareConfig &config,
     // inference tick faults in BuildAdapterTarget with "no hold target is configured", after
     // engagement -- 0.5 s into a live engagement is too late to learn that the 29-action export
     // cannot be held, so the load refuses it.
-    if (policy->spec.family == PolicyFamily::VAE_TRACKING || IsDiffusionFamily(policy->spec.family)) continue;
     const int action_width = PolicyActionWidth(policy->metadata);
     const int joint_count = static_cast<int>(policy->metadata.joint_names.size());
     if (action_width == joint_count) continue;
@@ -823,11 +585,7 @@ bool ValidateLoadedPoliciesCommandReady(const HardwareConfig &config,
   }
   for (const auto *policy : loaded) {
     if (policy == nullptr) continue;
-    const std::vector<std::string> &policy_joints =
-        policy->spec.family == PolicyFamily::VAE_TRACKING ? policy->vae.contract.joint_names
-        : IsDiffusionFamily(policy->spec.family)
-            ? PlanBundle(*policy).bootstrap_vae.contract.joint_names
-            : policy->metadata.joint_names;
+    const std::vector<std::string> &policy_joints = policy->metadata.joint_names;
     if (config.damping.source == "native_profile") {
       for (const auto &name : NativeProfileMissingJoints(native.profile.damping, policy_joints))
         reasons->push_back("native damping profile misses policy '" + policy->spec.name + "' joint '" + name + "'");
@@ -906,108 +664,7 @@ std::string LoadedPolicyJson(const LoadedPolicy &loaded)
     out << "]}";
     return out.str();
   }
-  if (IsDiffusionFamily(loaded.spec.family)) {
-    const x2::d5::DiffusionBundlePayload &bundle = PlanBundle(loaded);
-    const x2::d5::DiffusionBundleContract &contract = bundle.contract;
-    const VaeDeploymentContract &reference = bundle.bootstrap_vae.contract;
-    // The declared update rule is reported as it is.  A flow bundle prints its own `sampler`
-    // object and `window.step_updates`, so it never reports a DDIM update count as its cost; a
-    // DDIM bundle keeps `window.ddim_updates` exactly as before, so no existing report reader
-    // changes meaning.
-    const bool flow_sampler = contract.sampler_method == x2::d5::SamplerMethod::EULER_X0;
-    std::ostringstream out;
-    out << "{\"name\":" << JsonQuote(loaded.spec.name)
-        << ",\"family\":" << JsonQuote(PolicyFamilyName(loaded.spec.family))
-        << ",\"mode\":" << JsonQuote(ResolvedPolicyModeName(loaded.spec.mode))
-        << ",\"model\":" << JsonQuote(loaded.spec.model_path)
-        << ",\"sha256\":" << JsonQuote(bundle.descriptor_sha256)
-        << ",\"obs_width\":" << contract.conditioning_dim
-        << ",\"action_width\":" << contract.action_dim
-        << ",\"simulation_only\":true"
-        << ",\"bundle\":{\"descriptor_sha256\":" << JsonQuote(bundle.descriptor_sha256)
-        << ",\"denoiser_sha256\":" << JsonQuote(bundle.denoiser_sha256)
-        << ",\"stats_sha256\":" << JsonQuote(bundle.stats_sha256)
-        << ",\"encoder_sha256\":" << JsonQuote(bundle.bootstrap_vae.encoder_sha256)
-        << ",\"decoder_sha256\":" << JsonQuote(bundle.bootstrap_vae.decoder_sha256)
-        << ",\"closure_verified\":" << (bundle.closure_verified ? "true" : "false") << "}"
-        << ",\"task\":{\"contract_identity\":" << JsonQuote(contract.task.contract_identity)
-        << ",\"vae_identity\":" << JsonQuote(contract.task.vae_identity)
-        << ",\"projection_identity\":" << JsonQuote(contract.task.projection_identity)
-        << ",\"model_identity\":" << JsonQuote(contract.task.model_identity)
-        << ",\"source_revision_x2\":" << JsonQuote(contract.task.source_revision_x2)
-        << ",\"source_revision_mjlab\":" << JsonQuote(contract.task.source_revision_mjlab)
-        << ",\"task_mode\":\"unguided_continuation\"}"
-        << ",\"backend\":" << JsonQuote(contract.backend)
-        << ",\"bootstrap_member\":" << JsonQuote(contract.bootstrap_member)
-        << ",\"bootstrap_reference\":{\"frames\":" << bundle.bootstrap_vae.motion.frame_count()
-        << ",\"fps\":" << bundle.bootstrap_vae.motion.fps() << "}"
-        << ",\"window\":{\"rows\":" << contract.window_rows << ",\"current_row\":" << contract.current_row
-        << ",\"past\":" << contract.past_steps << ",\"future\":" << contract.future_steps
-        << (flow_sampler ? ",\"step_updates\":" + std::to_string(contract.flow_grid.steps)
-                         : ",\"ddim_updates\":" + std::to_string(contract.ddim_updates))
-        << "}";
-    if (flow_sampler) {
-      out << ",\"sampler\":{\"method\":" << JsonQuote(x2::d5::SamplerMethodName(contract.sampler_method))
-          << ",\"max_level\":" << contract.flow_grid.max_level
-          << ",\"steps\":" << contract.flow_grid.steps
-          << ",\"updates\":" << contract.flow_grid.steps
-          << ",\"levels\":[";
-      for (int index = 0; index <= contract.flow_grid.steps; ++index) {
-        if (index) out << ',';
-        out << contract.flow_grid.levels[static_cast<std::size_t>(index)];
-      }
-      out << "]}";
-    }
-    out << ",\"graphs\":{\"encoder\":{\"reference\":68,\"latent\":32},"
-           "\"decoder\":{\"conditioning\":99,\"latent\":32,\"action\":31},"
-           "\"denoiser\":{\"noisy_tokens\":[1,41,167],\"step_ids\":[1,41,2]}}"
-        << ",\"defaults\":{\"fallback_warning_ticks\":" << contract.fallback_warning_ticks
-        << ",\"max_source_age_seconds\":" << contract.max_source_age_seconds
-        << ",\"max_future_skew_seconds\":" << contract.max_future_skew_seconds << "}"
-        << ",\"reference_contract\":{\"control_hz\":" << reference.control_hz
-        << ",\"reference_dim\":" << reference.reference_dim
-        << ",\"conditioning_dim\":" << reference.conditioning_dim
-        << ",\"latent_dim\":" << reference.latent_dim
-        << ",\"action_dim\":" << reference.action_dim << "}"
-        << ",\"joint_order\":[";
-    for (size_t i = 0; i < reference.joint_names.size(); ++i) {
-      if (i) out << ',';
-      out << JsonQuote(reference.joint_names[i]);
-    }
-    out << "]}";
-    return out.str();
-  }
   std::ostringstream out; out << "{\"name\":" << JsonQuote(loaded.spec.name) << ",\"family\":" << JsonQuote(PolicyFamilyName(loaded.spec.family)) << ",\"mode\":" << JsonQuote(ResolvedPolicyModeName(loaded.spec.mode)) << ",\"model\":" << JsonQuote(loaded.spec.model_path) << ",\"sha256\":" << JsonQuote(loaded.spec.model_sha256) << ",\"obs_width\":";
-  if (loaded.spec.family == PolicyFamily::VAE_TRACKING) {
-    out << loaded.vae.contract.conditioning_dim << ",\"action_width\":" << loaded.vae.contract.action_dim
-      << ",\"bundle\":{\"descriptor_sha256\":" << JsonQuote(loaded.vae.descriptor_sha256)
-      << ",\"descriptor_version\":" << loaded.vae.descriptor_version
-      << ",\"contract_sha256\":" << JsonQuote(loaded.vae.contract_sha256)
-      << ",\"motion_sha256\":" << JsonQuote(loaded.vae.motion_sha256)
-      << ",\"parity_sha256\":" << JsonQuote(loaded.vae.parity_sha256)
-      << ",\"encoder_sha256\":" << JsonQuote(loaded.vae.encoder_sha256)
-      << ",\"decoder_sha256\":" << JsonQuote(loaded.vae.decoder_sha256) << "}"
-      << ",\"motion\":{\"length_frames\":" << loaded.vae.motion.frame_count() << ",\"fps\":" << loaded.vae.motion.fps() << ",\"endpoint\":\"hold_final_reference_continue_inference\"}"
-      << ",\"graphs\":{\"encoder\":{\"reference\":68,\"latent\":32},\"decoder\":{\"conditioning\":99,\"latent\":32,\"actions\":31}}"
-      << ",\"joint_order\":[";
-    for (size_t i=0;i<loaded.vae.contract.joint_names.size();++i) { if(i) out<<','; out<<JsonQuote(loaded.vae.contract.joint_names[i]); }
-    out << "],\"frames\":{\"anchor\":\"torso_link\",\"anchor_source\":\"pelvis_imu_plus_waist_fk\",\"gyro\":\"pelvis_imu\",\"gravity\":\"robot/pelvis\"}";
-    if (loaded.vae.descriptor_version == 3 && !loaded.vae.members.empty()) {
-      out << ",\"members\":[";
-      for (size_t i = 0; i < loaded.vae.members.size(); ++i) {
-        const VaeMemberPayload &m = loaded.vae.members[i];
-        if (i) out << ',';
-        out << "{\"index\":" << i << ",\"teacher_id\":" << JsonQuote(m.teacher_id)
-            << ",\"motion_sha256\":" << JsonQuote(m.motion_sha256)
-            << ",\"parity_sha256\":" << JsonQuote(m.parity_sha256)
-            << ",\"frames\":" << m.motion_frames << ",\"fps\":" << m.motion_fps << "}";
-      }
-      out << "]";
-    }
-    out << "}";
-    return out.str();
-  }
-
   if (loaded.spec.family == PolicyFamily::VELOCITY) {
     out << VelocityObservationWidth(loaded.metadata);
   } else if (loaded.spec.family == PolicyFamily::TRACKING) {

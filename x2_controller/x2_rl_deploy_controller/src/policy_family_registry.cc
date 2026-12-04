@@ -19,7 +19,6 @@
 const PolicyFamilyHost *VendorTrackingFamilyHostAccessor();
 const PolicyFamilyHost *TrackingFamilyHostAccessor();
 const PolicyFamilyHost *StandingFamilyHostAccessor();
-const PolicyFamilyHost *FlowTrackingFamilyHostAccessor();
 const PolicyFamilyHost *JointPoseFamilyHostAccessor();
 const PolicyFamilyHost *TennisFamilyHostAccessor();
 
@@ -40,7 +39,6 @@ const std::vector<const PolicyFamilyHost *> &RegisteredPolicyFamilyHosts()
       VendorTrackingFamilyHostAccessor(),
       TrackingFamilyHostAccessor(),
       StandingFamilyHostAccessor(),
-      FlowTrackingFamilyHostAccessor(),
       JointPoseFamilyHostAccessor(),
       TennisFamilyHostAccessor(),
   };

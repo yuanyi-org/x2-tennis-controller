@@ -21,7 +21,7 @@
 /// intervals do not overlap: each `mark` closes the interval opened by the previous mark.
 ///
 /// Stage names match the code seams they measure:
-///   service    ServiceDiffusionStartupRequest
+///   service    inference-tick entry (reserved stage; the kept families do no work here)
 ///   feed       FeedManagerObservations (adaptor observation build for every lane)
 ///   mgr_enter  PolicyManager::Tick entry (manager lock, snapshot load)
 ///   mgr_settick runner SetCurrentTick broadcast
@@ -154,8 +154,8 @@ inline Frame& frame()
   return instance;
 }
 
-/// One switch for every controller debug writer: `X2_DEBUG=1` turns on the per-frame timing line,
-/// the receive debug logger and the D5 ownership counter line.  The older single-purpose
+/// One switch for every controller debug writer: `X2_DEBUG=1` turns on the per-frame timing line
+/// and the receive debug logger.  The older single-purpose
 /// variables still work and are unchanged: `X2_RECEIVE_DEBUG=1` and `X2_FRAME_TIMING=1`.
 inline bool DebugEnabled()
 {
@@ -206,20 +206,6 @@ struct DebugFile
 
 /// The process-wide debug file.  Written only by the inference thread.
 inline DebugFile& debug_file()
-{
-  static DebugFile instance;
-  return instance;
-}
-
-/// Three-column trace for the closed-loop phase question: one line per control frame the diffusion
-/// runner owns,
-///   `<control frames since the engagement>,<reference frame this tick plays>,<frame the measured
-///    pose matches>`.
-/// A plot of the second and third columns against the first shows at a glance whether the reference
-/// moves one frame per control frame, and how far the command leads the measured pose.  The third
-/// column is -1 in a tick-aligned run, which measures no phase.  Same switch, same directory and
-/// same 16 MiB bound as the debug file.
-inline DebugFile& phase_trace_file()
 {
   static DebugFile instance;
   return instance;

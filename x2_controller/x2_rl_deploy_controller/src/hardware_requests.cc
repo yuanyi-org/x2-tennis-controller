@@ -149,11 +149,6 @@ void HardwareRuntime::RequestStandingPolicy()
 
 void HardwareRuntime::RequestTrackingPolicy(bool with_recovery)
 {
-  if (named_policy_mode_ && selected_policy_spec_.family == PolicyFamily::VAE_TRACKING) {
-    // Both a+4 and a+6 open the operator member menu; recovery is carried by the eventual pick.
-    OpenVaeMemberMenu(with_recovery);
-    return;
-  }
   if (named_policy_mode_ && vendor_tracking_configured_) {
     // Named a+4 always selects the one named experiment; a+5 is reserved for legacy mode.
     RequestVendorTrackingPolicy();
@@ -343,37 +338,10 @@ void HardwareRuntime::RequestVendorTrackingPolicy()
               cfg_.vendor_tracking.motion.start_frame);
 }
 
-void HardwareRuntime::RequestFlowPolicy()
-{
-  // Plan R7: the flow host owns the ordered refusals; the shared plan-lane request below owns the
-  // queue write.  A flow bundle serves only the unguided a+7 plan.
-  const PolicyFamilyHost *family = FindPolicyFamilyHost(PolicyFamilyId::FLOW_TRACKING);
-  if (family == nullptr) {
-    RCLCPP_ERROR(this->get_logger(), "flow policy family host is not registered");
-    return;
-  }
-  PolicyFamilyEngageFacts facts;
-  facts.observe_only = observe_only_;
-  facts.latched = safety_.latched();
-  const std::string latch_reason = facts.latched ? safety_.reason() : std::string();
-  facts.latch_reason = latch_reason.c_str();
-  facts.configured = diffusion_configured_ && selected_policy_spec_.family == PolicyFamily::FLOW_TRACKING;
-  facts.rl_active = mode_ == Mode::RL_ACTIVE;
-  facts.blending = mode_ == Mode::RL_BLEND;
-  facts.joint_default_complete = joint_default_runner_ != nullptr && joint_default_runner_->joint_default_complete();
-  facts.active_policy = static_cast<int>(active_policy_.load());
-  const PolicyFamilyEngageVerdict verdict = family->RequestEngage(facts);
-  if (verdict.action != PolicyFamilyEngageAction::ENGAGE) {
-    RCLCPP_WARN(this->get_logger(), "%s", verdict.detail.c_str());
-    return;
-  }
-  RequestDiffusionBootstrap();
-}
-
 void HardwareRuntime::RequestJointPosePolicy()
 {
   // Plan R7: the joint-pose host owns the ordered refusals; this method keeps every effect in the
-  // same order the flow family uses - the manager ownership request, the mode and the evidence
+  // same order the other families use - the manager ownership request, the mode and the evidence
   // event.  The predecessor remains the publishable owner until the first accepted joint-pose
   // action, exactly like the other manager families.
   const PolicyFamilyHost *family = FindPolicyFamilyHost(PolicyFamilyId::JOINT_POSE_TRACKING);
@@ -509,9 +477,6 @@ void HardwareRuntime::RequestFamilyEngage(PolicyFamilyId family)
     case PolicyFamilyId::VENDOR_TRACKING:
       RequestVendorTrackingPolicy();
       return;
-    case PolicyFamilyId::FLOW_TRACKING:
-      RequestFlowPolicy();
-      return;
     case PolicyFamilyId::JOINT_POSE_TRACKING:
       RequestJointPosePolicy();
       return;
@@ -628,9 +593,6 @@ bool HardwareRuntime::SwitchActivePolicy(bool to_tracking)
     }
   }
 
-  InvalidateVaeRequests();
-  vae_reference_hold_ = false;
-  InvalidateDiffusionCommands();
   prev_action_.setZero();
   prev_action_valid_ = false;
   accepted_action_seq_ = -1;
@@ -723,10 +685,6 @@ void HardwareRuntime::SimUpdateSettle()
     std::lock_guard<std::mutex> alock(vendor_tracking_adapter_mutex_);
     vendor_tracking_adapter_.HoldReference(false);
     if (vendor_runner_ != nullptr) vendor_runner_->HoldReference(false);
-  } else if (sim_settle_policy_ == ActivePolicy::VAE_TRACKING) {
-    // The VAE lane holds its accepted-step clock inside the manager runner.
-    vae_reference_hold_ = false;
-    if (vae_runner_ != nullptr) vae_runner_->SetReferenceHeld(false);
   }
   evidence_.Event("settle_end", "held the reference for " + std::to_string(elapsed) + " s after the harness release");
   RCLCPP_INFO(this->get_logger(), "[sim] settle finished after %.2f s: the reference now advances", elapsed);
@@ -796,6 +754,19 @@ double HardwareRuntime::ProbeMotionEndFrame()
     RCLCPP_ERROR(this->get_logger(), "[recovery] probe failed: %s", e.what());
     return 0.0;
   }
+}
+
+void HardwareRuntime::ArmRecovery()
+{
+  if (recovery_end_frame_ <= 0.0) {
+    RCLCPP_WARN(this->get_logger(), "[recovery] cannot arm: no probed endpoint");
+    return;
+  }
+  recovery_configured_ = true;
+  recovery_triggered_ = false;
+  // Reset handover state for this fresh tracking session.
+  evidence_.Event("recovery_arm", "handover at frame " + std::to_string(recovery_early_frame_) +
+                                      " blend=" + std::to_string(recovery_blend_s_));
 }
 
 bool HardwareRuntime::RecoveryHandoverReady() const

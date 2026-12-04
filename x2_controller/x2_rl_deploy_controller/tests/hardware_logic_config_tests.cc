@@ -1,6 +1,5 @@
 // Hardware standing-release logic tests: the hardware config loader, the native profile, the named
-// policy catalog, the simulation-recovery config and the guidance-reference menu.  No ROS, no
-// robot.
+// policy catalog and the simulation-recovery config.  No ROS, no robot.
 //
 // tests/hardware_logic_fixtures.h owns the fixtures, the helpers and the section declarations.
 
@@ -275,80 +274,6 @@ void TestHardwareConfig()
     CHECK_NEAR(damp_empty.at("head_pitch_joint"), 0.0, 1e-12);
     CHECK_NEAR(stiff_empty.at("head_pitch_joint"), 0.0, 1e-12);
   }
-  {
-    // Root-velocity guidance (`a+9`): an absent block leaves the mode disabled with the plan
-    // defaults; a declared block is parsed; every range is enforced and the error names its key.
-    HardwareConfigLoad defaults;
-    CHECK(LoadHardwareConfigBase(
-        WriteTempConfig("policy: {adapter: velocity, path: /tmp/nonexistent.onnx}\n"), &defaults));
-    CHECK(!defaults.config.velocity_guidance.enabled);
-    CHECK_NEAR(defaults.config.velocity_guidance.speed_mps, 0.5, 1e-9);
-    CHECK_NEAR(defaults.config.velocity_guidance.strength, 0.0, 1e-9);
-    CHECK_NEAR(defaults.config.velocity_guidance.gradient_clip_norm, 1.0, 1e-9);
-    CHECK(defaults.config.velocity_guidance.first_row == 9);
-    CHECK(defaults.config.velocity_guidance.last_row == 40);
-
-    HardwareConfigLoad valid;
-    CHECK(LoadHardwareConfigBase(
-        WriteTempConfig("policy: {adapter: velocity, path: /tmp/nonexistent.onnx}\n"
-                         "diffusion:\n"
-                         "  velocity_guidance:\n"
-                         "    enabled: true\n"
-                         "    speed_mps: 0.4\n"
-                         "    strength: 2.5\n"
-                         "    gradient_clip_norm: 10.0\n"
-                         "    first_row: 12\n"
-                         "    last_row: 30\n"),
-        &valid));
-    CHECK(valid.errors.empty());
-    CHECK(valid.config.velocity_guidance.enabled);
-    CHECK_NEAR(valid.config.velocity_guidance.speed_mps, 0.4, 1e-9);
-    CHECK_NEAR(valid.config.velocity_guidance.strength, 2.5, 1e-9);
-    CHECK_NEAR(valid.config.velocity_guidance.gradient_clip_norm, 10.0, 1e-9);
-    CHECK(valid.config.velocity_guidance.first_row == 12);
-    CHECK(valid.config.velocity_guidance.last_row == 30);
-
-    // The strength deliberately has no upper bound: it is the knob the operator sweeps over a
-    // wide range.  A large finite value must load here; only a non-finite result of the update
-    // itself is refused, and that happens later, in the sampler.
-    HardwareConfigLoad large;
-    CHECK(LoadHardwareConfigBase(
-        WriteTempConfig("policy: {adapter: velocity, path: /tmp/nonexistent.onnx}\n"
-                         "diffusion:\n"
-                         "  velocity_guidance:\n"
-                         "    strength: 50.0\n"),
-        &large));
-    CHECK(large.errors.empty());
-    CHECK_NEAR(large.config.velocity_guidance.strength, 50.0, 1e-9);
-
-    struct BadBlock
-    {
-      const char *body;
-      const char *key;
-    };
-    const BadBlock bad[] = {
-        {"diffusion: {velocity_guidance: {speed_mps: 3.5}}\n", "speed_mps"},
-        {"diffusion: {velocity_guidance: {speed_mps: -0.1}}\n", "speed_mps"},
-        {"diffusion: {velocity_guidance: {strength: -0.5}}\n", "strength"},
-        {"diffusion: {velocity_guidance: {gradient_clip_norm: 0.0}}\n", "gradient_clip_norm"},
-        {"diffusion: {velocity_guidance: {gradient_clip_norm: 100.5}}\n", "gradient_clip_norm"},
-        {"diffusion: {velocity_guidance: {first_row: 8}}\n", "first_row"},
-        {"diffusion: {velocity_guidance: {last_row: 41}}\n", "last_row"},
-        {"diffusion: {velocity_guidance: {first_row: 20, last_row: 19}}\n", "last_row"},
-        {"diffusion: {velocity_guidance: {strenght: 1.0}}\n", "strenght"},
-        {"diffusion: {velocity_guidance: 1.0}\n", "velocity_guidance"},
-        {"diffusion: {other: 1}\n", "other"},
-    };
-    for (const BadBlock &block : bad) {
-      HardwareConfigLoad load;
-      const std::string text =
-          std::string("policy: {adapter: velocity, path: /tmp/nonexistent.onnx}\n") + block.body;
-      CHECK(!LoadHardwareConfigBase(WriteTempConfig(text), &load));
-      bool found = false;
-      for (const auto &e : load.errors) found |= e.find(block.key) != std::string::npos;
-      CHECK(found);
-    }
-  }
   // ---------------------------------------------------- hardware.ball_observation --------
   {
     // Absent block: nothing is declared, so no subscription is created and no launch changes.
@@ -375,18 +300,16 @@ void TestHardwareConfig()
     CHECK(defaults.config.ball_observation.require_ready);
     CHECK(defaults.config.ball_observation.source == HardwareConfig::BallSourceKind::kStereo);
 
-    // Explicit values are taken, and the block coexists with hardware.root_state.
+    // Explicit values are taken.
     HardwareConfigLoad explicit_values;
     CHECK(LoadHardwareConfigBase(
         WriteTempConfig("policy: {adapter: velocity, path: /tmp/nonexistent.onnx}\n"
                          "hardware:\n"
-                         "  root_state: {topic: /x2_root_state/odometry}\n"
                          "  ball_observation:\n"
                          "    topic: /perception/ball\n"
                          "    require_ready: false\n"),
         &explicit_values));
     CHECK(explicit_values.errors.empty());
-    CHECK(explicit_values.config.root_state.configured);
     CHECK(explicit_values.config.ball_observation.configured);
     CHECK(explicit_values.config.ball_observation.topic == "/perception/ball");
     CHECK(!explicit_values.config.ball_observation.require_ready);
@@ -690,6 +613,30 @@ void TestHardwareConfig()
           &load));
       bool found = false;
       for (const auto &e : load.errors) found |= e.find("history") != std::string::npos;
+      CHECK(found);
+    }
+  }
+  {
+    // The VAE and diffusion lanes are gone, so their blocks must be refused rather than ignored:
+    // a launch that still carries one expects a lane this build cannot run.
+    struct RetiredBlock
+    {
+      const char *body;
+      const char *key;
+    };
+    const RetiredBlock retired[] = {
+        {"diffusion: {}\n", "diffusion"},
+        {"recovery: {}\n", "recovery"},
+        {"sim: {diffusion: {}}\n", "sim.diffusion"},
+        {"sim: {measured_state: {}}\n", "measured_state"},
+    };
+    for (const RetiredBlock &item : retired) {
+      HardwareConfigLoad load;
+      const std::string text =
+          std::string("policy: {adapter: velocity, path: /tmp/nonexistent.onnx}\n") + item.body;
+      CHECK(!LoadHardwareConfigBase(WriteTempConfig(text), &load));
+      bool found = false;
+      for (const auto &e : load.errors) found |= e.find(item.key) != std::string::npos;
       CHECK(found);
     }
   }
@@ -1225,36 +1172,6 @@ void TestSimRecoveryConfig()
       CHECK(load.config.sim.recovery.early_frame == 300.0);
       CHECK(load.config.sim.recovery.blend_s == 0.1);
     }
-  }
-}
-
-void TestGuidanceReferenceMenu()
-{
-  // -------------------------------------------- D5 guidance reference menu (a+8) ----------
-  {
-    // Admission: open only from the standing owner, with at least one verified reference
-    // installed, no handover in progress and no latched safety fault.
-    CHECK(ClassifyGuidanceMenuOpen(false, true, false, false, true) == GuidanceMenuVerdict::OPEN);
-    CHECK(ClassifyGuidanceMenuOpen(true, true, false, false, true) ==
-          GuidanceMenuVerdict::REFUSE_OBSERVE_ONLY);
-    CHECK(ClassifyGuidanceMenuOpen(false, false, false, false, true) ==
-          GuidanceMenuVerdict::REFUSE_NOT_CONFIGURED);
-    CHECK(ClassifyGuidanceMenuOpen(false, true, true, false, true) ==
-          GuidanceMenuVerdict::REFUSE_LATCHED);
-    CHECK(ClassifyGuidanceMenuOpen(false, true, false, true, true) ==
-          GuidanceMenuVerdict::REFUSE_DURING_BLEND);
-    CHECK(ClassifyGuidanceMenuOpen(false, true, false, false, false) ==
-          GuidanceMenuVerdict::REFUSE_NOT_STANDING);
-    // Refusal order, same as the VAE member picker: observe-only wins over everything, and a
-    // latched fault is reported before the ownership problem.
-    CHECK(ClassifyGuidanceMenuOpen(true, false, true, true, false) ==
-          GuidanceMenuVerdict::REFUSE_OBSERVE_ONLY);
-    CHECK(ClassifyGuidanceMenuOpen(false, true, true, true, false) ==
-          GuidanceMenuVerdict::REFUSE_LATCHED);
-    // The operator message names the missing references instead of the policy state.
-    CHECK(std::string(GuidanceMenuVerdictText(GuidanceMenuVerdict::REFUSE_NOT_CONFIGURED))
-              .find("no verified guidance references") != std::string::npos);
-    CHECK(std::string(GuidanceMenuVerdictText(GuidanceMenuVerdict::OPEN)) == "open");
   }
 }
 

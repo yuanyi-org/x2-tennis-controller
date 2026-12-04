@@ -58,6 +58,7 @@ using x2_rl_deploy_controller::kReceiveTopicCount;
 // translation unit names the ones it uses.
 using x2::detail::ProjectedGravity;
 using x2::detail::EncodeSensorSnapshot;
+using x2::detail::SensorSnapshot;
 
 // The provider retains exactly as many estimates as the `ball_hist_pelvis` term carries; a change
 // on one side must not silently truncate or duplicate the term.
@@ -450,14 +451,6 @@ bool HardwareRuntime::BuildManagerObservation(const std::string& runner_id,
     anchor_contract = &tracking_adapter_.anchor_contract();
   } else if (policy == ActivePolicy::VENDOR_TRACKING) {
     metadata = &vendor_tracking_metadata_;
-  } else if (policy == ActivePolicy::VAE_TRACKING) {
-    metadata = &vae_metadata_;
-    imu_source = vae_bundle_.contract.imu_source;
-    anchor_contract = &vae_bundle_.contract.anchor_contract;
-  } else if (ActiveIsPlanLane(policy)) {
-    metadata = &diffusion_metadata_;
-    imu_source = diffusion_payload_.bootstrap_vae.contract.imu_source;
-    anchor_contract = &diffusion_payload_.bootstrap_vae.contract.anchor_contract;
   } else if (policy == ActivePolicy::JOINT_POSE_TRACKING) {
     metadata = &joint_pose_metadata_;
     imu_source = joint_pose_anchor_contract_.imu_source;
@@ -470,7 +463,7 @@ bool HardwareRuntime::BuildManagerObservation(const std::string& runner_id,
   joint_count = metadata->joint_names.size();
 
   AdapterObsContext context;
-  VaeSensorSnapshot sensor;
+  SensorSnapshot sensor;
   // The previous-action history is exactly as wide as the action vector: 29 for the 112-wide tennis
   // layout, whose 29 actions span 31 joints, and the joint count for every equal-width layout.  A
   // 31-wide history for a 29-action export is refused by the adapter on every tick.
@@ -591,10 +584,6 @@ bool HardwareRuntime::BuildManagerObservation(const std::string& runner_id,
       const char* const names[] = {"waist_yaw_joint", "waist_pitch_joint", "waist_roll_joint"};
       const auto it = board.joints.find(names[i]);
       if (it == board.joints.end()) {
-        if (policy == ActivePolicy::VAE_TRACKING || ActiveIsPlanLane(policy)) {
-          if (error != nullptr) *error = std::string("joint '") + names[i] + "' has not been received yet";
-          return false;
-        }
         sensor.waist_ypr(i) = 0.0F;
       } else {
         sensor.waist_ypr(i) = static_cast<float>(it->second.position);
@@ -618,8 +607,6 @@ bool HardwareRuntime::BuildManagerObservation(const std::string& runner_id,
   const std::vector<double> sensor_values = EncodeSensorSnapshot(sensor);
   if (runner_id == policy_family_owner::kJointDefault) {
     input.values = sensor_values;
-  } else if (policy == ActivePolicy::VAE_TRACKING || ActiveIsPlanLane(policy)) {
-    input.values = sensor_values;
   } else if (policy == ActivePolicy::STANDING || policy == ActivePolicy::TENNIS) {
     Eigen::VectorXf values;
     if (velocity_runner == nullptr || !velocity_runner->BuildObservation(context, &values, error)) return false;
@@ -640,23 +627,9 @@ bool HardwareRuntime::BuildManagerObservation(const std::string& runner_id,
 
   const long long captured_us = NowUs();
   std::string submit_error;
-  const bool cache_input = policy == ActivePolicy::VAE_TRACKING || ActiveIsPlanLane(policy);
-  Observation stored;
-  if (!policy_manager_->SubmitObservation(runner_id, input, captured_us, &submit_error,
-                                          cache_input ? &stored : nullptr)) {
+  if (!policy_manager_->SubmitObservation(runner_id, input, captured_us, &submit_error)) {
     if (error != nullptr) *error = submit_error;
     return false;
-  }
-  if (cache_input) {
-    // Cache the exact manager-tagged input, not a separately numbered copy.
-    std::lock_guard<std::mutex> lock(manager_observation_mutex_);
-    if (policy == ActivePolicy::VAE_TRACKING) {
-      manager_vae_observation_ = std::move(stored);
-      manager_vae_observation_valid_ = true;
-    } else {
-      manager_diffusion_observation_ = std::move(stored);
-      manager_diffusion_observation_valid_ = true;
-    }
   }
   // Evidence: cache this tick's runner input per lane. The recorder never writes evidence here:
   // TickManager selects the owner AFTER the tick and builds the coherent record from this cache,
@@ -696,24 +669,11 @@ bool HardwareRuntime::FeedManagerObservations(std::string* error)
     if (id == policy_family_owner::kJointDefault && joint_default_runner_ == nullptr) return;
     if (policy == ActivePolicy::TRACKING && tracking_runner_ == nullptr) return;
     if (policy == ActivePolicy::VENDOR_TRACKING && vendor_runner_ == nullptr) return;
-    if (policy == ActivePolicy::VAE_TRACKING && vae_runner_ == nullptr) return;
-    if (policy == ActivePolicy::DIFFUSION_TRACKING && diffusion_runner_ == nullptr) return;
-    if (policy == ActivePolicy::FLOW_TRACKING && flow_runner_ == nullptr) return;
     if (policy == ActivePolicy::JOINT_POSE_TRACKING && joint_pose_runner_ == nullptr) return;
     std::string local_error;
     if (BuildManagerObservation(id, policy, &local_error)) {
       any = true;
-      if (PolicyFamilyIdFromOwner(id) == PolicyFamilyId::DIFFUSION_TRACKING ||
-          PolicyFamilyIdFromOwner(id) == PolicyFamilyId::FLOW_TRACKING) {
-        std::lock_guard<std::mutex> olock(manager_observation_mutex_);
-        manager_diffusion_observation_error_.clear();
-      }
     } else {
-      if (PolicyFamilyIdFromOwner(id) == PolicyFamilyId::DIFFUSION_TRACKING ||
-          PolicyFamilyIdFromOwner(id) == PolicyFamilyId::FLOW_TRACKING) {
-        std::lock_guard<std::mutex> olock(manager_observation_mutex_);
-        manager_diffusion_observation_error_ = local_error;
-      }
       const bool not_seeded_by_design =
           id == tracking_runner && local_error == kTrackingReferenceNotSeeded &&
           !tracking_lane_wanted;
@@ -741,9 +701,6 @@ bool HardwareRuntime::FeedManagerObservations(std::string* error)
   feed(PolicyFamilyOwnerName(PolicyFamilyId::TRACKING), ActivePolicy::TRACKING);
   feed(PolicyFamilyOwnerName(PolicyFamilyId::VENDOR_TRACKING), ActivePolicy::VENDOR_TRACKING);
   feed(policy_family_owner::kJointDefault, ActivePolicy::STANDING);
-  feed(PolicyFamilyOwnerName(PolicyFamilyId::VAE_TRACKING), ActivePolicy::VAE_TRACKING);
-  feed(PolicyFamilyOwnerName(PolicyFamilyId::DIFFUSION_TRACKING), ActivePolicy::DIFFUSION_TRACKING);
-  feed(PolicyFamilyOwnerName(PolicyFamilyId::FLOW_TRACKING), ActivePolicy::FLOW_TRACKING);
   feed(PolicyFamilyOwnerName(PolicyFamilyId::JOINT_POSE_TRACKING), ActivePolicy::JOINT_POSE_TRACKING);
   return any;
 }
@@ -757,13 +714,6 @@ std::vector<double> HardwareRuntime::OwnerAcceptedRawAction(const std::string &o
   if (owner == policy_family_owner::kJointDefault) return std::vector<double>();
   if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::TRACKING && tracking_runner_ != nullptr) return tracking_runner_->PreviousActionCopy();
   if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::VENDOR_TRACKING && vendor_runner_ != nullptr) return vendor_runner_->PreviousActionCopy();
-  if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::VAE_TRACKING && vae_runner_ != nullptr) return vae_runner_->PreviousActionCopy();
   if (PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::JOINT_POSE_TRACKING && joint_pose_runner_ != nullptr) return joint_pose_runner_->PreviousActionCopy();
-  if ((PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::DIFFUSION_TRACKING ||
-       PolicyFamilyIdFromOwner(owner) == PolicyFamilyId::FLOW_TRACKING) &&
-      diffusion_lane_ != nullptr) {
-    const x2::d5::Action &action = diffusion_lane_->previous_action();
-    return std::vector<double>(action.begin(), action.end());
-  }
   return std::vector<double>();
 }

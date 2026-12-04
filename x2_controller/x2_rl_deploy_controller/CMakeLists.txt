@@ -54,6 +54,7 @@ set(X2_POLICY_STACK_SOURCES
   src/twist_command_source.cc
   src/hardware_config_ball.cc
   src/hardware_config_safety.cc
+  src/hardware_config_retired.cc
   src/policy_catalog.cc
   src/policy_loader.cc
   src/ort_value_guard.cc
@@ -64,11 +65,9 @@ set(X2_POLICY_STACK_SOURCES
   src/velocity_adapter.cc
   src/tracking_adapter.cc
   src/vendor_tracking_adapter.cc
-  src/vae_tracking_adapter.cc
   src/native_profile.cc
   src/anchor_contract.cc
   src/x2_kinematics.cc
-  src/diffusion_bundle.cc
   src/joint_pose_bundle.cc
   src/joint_pose_observation.cc
   src/mocap_ball_adapter.cc
@@ -77,14 +76,6 @@ set(X2_POLICY_STACK_SOURCES
 # ONNX Runtime session options, shared by every ONNX Runtime target.
 set(X2_ORT_SOURCES
   src/ort_session_options.cc)
-
-# VAE tracking adapter and the logic it needs.  Subset of X2_POLICY_STACK_SOURCES.
-set(X2_VAE_SOURCES
-  src/anchor_contract.cc
-  src/policy_adapter.cc
-  src/runtime_policy_logic.cc
-  src/vae_tracking_adapter.cc
-  src/x2_kinematics.cc)
 
 # ROS-free command path shared by the command-path and runner suites.
 set(X2_HOST_LOGIC_SOURCES
@@ -96,34 +87,13 @@ set(X2_HOST_LOGIC_SOURCES
   src/tracking_adapter.cc
   src/vendor_tracking_adapter.cc
   src/observation_plan.cc
-  src/vae_tracking_adapter.cc
   src/anchor_contract.cc
   src/x2_kinematics.cc
   src/source_runners.cc
   src/twist_command_source.cc
-  src/vae_runner.cc
   src/policy_manager.cc
   src/policy_manager_handover.cc)
 
-# D5 planner core.  Add further diffusion_runtime modules to
-# X2_D5_RUNTIME_SOURCES: every target that runs the planner takes that group, and
-# the planner fixture substitutes the sampler at link time and takes it alone.
-set(X2_D5_RUNTIME_SOURCES
-  src/diffusion_runtime.cc
-  src/diffusion_plan_window.cc
-  src/diffusion_protocol.cc
-  src/diffusion_noise.cc
-  src/diffusion_window_trace.cc
-  src/diffusion_planner_executor.cc
-  src/diffusion_guidance.cc)
-set(X2_D5_NUMERICS_SOURCES
-  src/diffusion_numerics.cc
-  src/diffusion_velocity_guidance.cc)
-set(X2_D5_SOURCES
-  ${X2_D5_RUNTIME_SOURCES}
-  ${X2_D5_NUMERICS_SOURCES})
-set(X2_D5_WORKER_SOURCES
-  src/diffusion_planner_worker.cc)
 
 # Controller-only sources: no ROS-free test target can carry them.  They need rclcpp or
 # aimdk_msgs (main, receive_debug) or ONNX Runtime (ort_policy_engine) at link time.
@@ -140,10 +110,7 @@ set(X2_HOST_RUNTIME_SOURCES
   src/hardware_io.cc
   src/hardware_observation.cc
   src/hardware_adoption.cc
-  src/hardware_state.cc
   src/hardware_requests.cc
-  src/hardware_diffusion_host.cc
-  src/hardware_vae_host.cc
   src/hardware_console.cc
   src/hardware_evidence.cc)
 
@@ -160,7 +127,6 @@ set(X2_POLICY_FAMILY_SOURCES
   src/policy_family_vendor_tracking.cc
   src/policy_family_tracking.cc
   src/policy_family_standing.cc
-  src/policy_family_flow_tracking.cc
   src/policy_family_joint_pose.cc
   src/policy_family_tennis.cc)
 
@@ -185,7 +151,6 @@ endfunction()
 add_executable(${PROJECT_NAME}
   ${X2_POLICY_STACK_SOURCES}
   ${X2_ORT_SOURCES}
-  ${X2_D5_SOURCES}
   ${X2_CONTROLLER_ONLY_SOURCES}
   ${X2_HOST_RUNTIME_SOURCES}
   ${X2_POLICY_FAMILY_SOURCES}
@@ -193,22 +158,14 @@ add_executable(${PROJECT_NAME}
   src/inference_trace.cc
   src/safety_supervisor.cc src/receive_diagnostics.cc
   src/joint_command_pipeline.cc src/evidence_log.cc
-  src/hardware_state_provider.cc src/hardware_world_state.cc src/x2_body_kinematics.cc
+  src/x2_body_kinematics.cc
   src/ball_observation_provider.cc src/ball_sample_store.cc src/joint_history.cc
   src/mocap_ball_provider.cc src/mocap_frame_check.cc src/ball_source_factory.cc
-  src/diffusion_sim_provider.cc src/diffusion_controller_lane.cc
-  src/diffusion_controller_lane_reference.cc
   src/command_composition.cc src/canonical_command_trace.cc
-  src/source_runners.cc src/twist_command_source.cc src/vae_runner.cc src/diffusion_runner.cc src/plan_runner.cc
-  src/diffusion_lane_backend.cc
-  src/flow_runner.cc src/flow_lane_backend.cc
+  src/source_runners.cc src/twist_command_source.cc
   src/joint_pose_window.cc src/joint_pose_sampler.cc src/joint_pose_reference.cc
   src/joint_pose_adapter.cc src/joint_pose_runner.cc
   src/sim_harness_release_listener.cc src/policy_manager.cc src/policy_manager_handover.cc)
-
-# The D5 shim snapshot header is shared with the simulator-side writer; the reader includes it
-# by name, so the package target needs the checkout's shim/include on its include path.
-target_include_directories(${PROJECT_NAME} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../shim/include>)
 
 target_link_libraries(${PROJECT_NAME} onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen)
 
@@ -221,15 +178,6 @@ target_include_directories(
 ament_target_dependencies(${PROJECT_NAME} rclcpp aimdk_msgs sensor_msgs nav_msgs geometry_msgs std_msgs yaml-cpp)
 
 install(TARGETS ${PROJECT_NAME} DESTINATION lib/${PROJECT_NAME})
-
-# D5 planner worker: the persistent child process the controller spawns (argv[1] = private
-# channel, `--denoiser <asset>`). It is installed beside the controller binary, which is where
-# the runtime resolves its default executable path.
-add_executable(x2_diffusion_planner_worker
-  src/diffusion_planner_main.cc ${X2_D5_WORKER_SOURCES} ${X2_D5_SOURCES} ${X2_ORT_SOURCES})
-target_link_libraries(x2_diffusion_planner_worker onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen pthread)
-target_include_directories(x2_diffusion_planner_worker PRIVATE include)
-install(TARGETS x2_diffusion_planner_worker DESTINATION lib/${PROJECT_NAME})
 
 # Standalone topic recorder: subscribes to the joint command/state HAL topics (plus the
 # torso IMU) and writes CSV at topic rate. Ships with the release so it can be run
@@ -267,16 +215,16 @@ if(BUILD_TESTING)
             tests/hardware_logic_safety_tests.cc
             tests/hardware_logic_config_tests.cc
             src/controller_cli.cc src/json_util.cc src/runtime_policy_logic.cc
-            src/hardware_config.cc src/hardware_config_safety.cc src/hardware_config_ball.cc
+            src/hardware_config.cc src/hardware_config_safety.cc src/hardware_config_retired.cc
+            src/hardware_config_ball.cc
             src/twist_command_source.cc
             src/mocap_ball_adapter.cc src/tennis_frame.cc src/mocap_frame_check.cc
             src/policy_catalog.cc src/policy_adapter.cc
             src/observation_plan.cc src/velocity_adapter.cc src/tracking_adapter.cc
             src/vendor_tracking_adapter.cc src/safety_supervisor.cc
             src/joint_command_pipeline.cc src/native_profile.cc src/evidence_log.cc
-            src/x2_kinematics.cc src/anchor_contract.cc src/vae_tracking_adapter.cc
-            src/hardware_world_state.cc src/x2_body_kinematics.cc
-            src/command_composition.cc
+            src/x2_kinematics.cc src/anchor_contract.cc
+            src/x2_body_kinematics.cc src/command_composition.cc
     LIBS yaml-cpp Eigen3::Eigen)
 
   # The policy-family host seam (plan R7).  This is the automated gate R7 requires: one family's
@@ -296,19 +244,10 @@ if(BUILD_TESTING)
             src/anchor_contract.cc src/x2_kinematics.cc
     LIBS yaml-cpp Eigen3::Eigen)
 
-  # Hardware root-state provider (Stage A): the estimator subscription and its validation
-  # rules.  This one needs rclcpp because the provider subscribes through a node; the test
-  # runs a single in-process node that publishes its own odometry and diagnostics, so no
-  # external graph, robot or HAL is involved.  ONNX-free and YAML-free on purpose.
-  x2_add_test(x2_hardware_state_provider_tests
-    SOURCES tests/hardware_state_provider_tests.cc src/hardware_state_provider.cc
-    LIBS yaml-cpp Eigen3::Eigen pthread
-    ROS_DEPS rclcpp nav_msgs std_msgs)
-
   # Ball-estimate provider (Stage 2a): the tennis ball subscription, its validation rules and the
-  # publisher-restart epoch rule.  Like the root-state provider above this one needs rclcpp because
-  # the provider subscribes through a node; the test runs one in-process publisher node and one
-  # consumer node, so no external graph, camera, robot or HAL is involved.  ONNX-free and YAML-free
+  # publisher-restart epoch rule.  This one needs rclcpp because the provider subscribes through a
+  # node; the test runs one in-process publisher node and one consumer node, so no external graph,
+  # camera, robot or HAL is involved.  ONNX-free and YAML-free
   # on purpose.  Eigen is header-only and comes from the ball contract's `RobotBodyPose`.
   x2_add_test(x2_ball_observation_provider_tests
     SOURCES tests/ball_observation_provider_tests.cc src/ball_observation_provider.cc
@@ -355,10 +294,6 @@ if(BUILD_TESTING)
     SOURCES tests/x2_body_kinematics_tests.cc src/x2_body_kinematics.cc
     LIBS yaml-cpp Eigen3::Eigen
     ARGS ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/x2_body_kinematics_fixtures.json)
-
-  x2_add_test(x2_hardware_world_state_tests
-    SOURCES tests/hardware_world_state_tests.cc src/hardware_world_state.cc src/x2_body_kinematics.cc
-    LIBS yaml-cpp Eigen3::Eigen)
 
   # Camera optical frame -> pelvis -> plate frame, the transform the tennis policy's ball
   # observation needs.  ROS-free and ORT-free: the model data is the compiled-in generated table,
@@ -432,31 +367,6 @@ if(BUILD_TESTING)
     LIBS yaml-cpp Eigen3::Eigen pthread
     ARGS ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/canonical-command-stream.csv)
 
-  # G3b D5 runner proof.  The backend is deterministic and ROS-free; the existing D5 integration
-  # suite covers the real closure, worker and numerics separately.  This target proves the runner
-  # lifecycle, admission horizon, receipt-only history and exact cleanup without live engagement.
-  x2_add_test(x2_diffusion_runner_tests
-    SOURCES tests/diffusion_runner_tests.cc
-            src/diffusion_runner.cc src/plan_runner.cc
-            src/joint_command_pipeline.cc src/policy_adapter.cc
-            src/anchor_contract.cc src/x2_kinematics.cc src/policy_manager.cc
-            src/policy_manager_handover.cc
-    LIBS Eigen3::Eigen pthread)
-
-  # F3 flow-runner proof: the same PlanRunner lifecycle under the flow family identity and the
-  # flow family host's key rules.  A deterministic fake backend drives warm, produce, receipt,
-  # standby and retire; no lane, model or worker is built here.  The family host sources and the
-  # adapters the other registered hosts apply supply the registration lookup this suite drives.
-  x2_add_test(x2_flow_runner_tests
-    SOURCES tests/flow_runner_tests.cc
-            src/flow_runner.cc src/plan_runner.cc
-            src/joint_command_pipeline.cc src/policy_adapter.cc
-            src/anchor_contract.cc src/x2_kinematics.cc
-            ${X2_POLICY_FAMILY_SOURCES}
-            src/vendor_tracking_adapter.cc src/tracking_adapter.cc src/observation_plan.cc
-            src/velocity_adapter.cc
-    LIBS yaml-cpp Eigen3::Eigen pthread)
-
   # Joint-pose lane proof: measured-window encoding, the bounded Euler sampler and the generated
   # reference table.  The sampler binds its denoiser through the `JointPoseDenoiserCall` seam, so
   # no graph runs; the ORT sources are linked only because the sampler unit also owns the
@@ -464,7 +374,7 @@ if(BUILD_TESTING)
   x2_add_test(x2_joint_pose_lane_tests
     SOURCES tests/joint_pose_lane_tests.cc
             src/joint_pose_window.cc src/joint_pose_sampler.cc src/joint_pose_reference.cc
-            src/vae_tracking_adapter.cc src/policy_adapter.cc
+            src/policy_adapter.cc
             src/anchor_contract.cc src/x2_kinematics.cc ${X2_ORT_SOURCES}
     LIBS onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen pthread)
 
@@ -491,7 +401,7 @@ if(BUILD_TESTING)
             src/joint_pose_reference.cc src/joint_pose_window.cc src/joint_pose_sampler.cc
             src/source_runners.cc src/joint_command_pipeline.cc src/policy_adapter.cc
             src/observation_plan.cc src/tracking_adapter.cc src/vendor_tracking_adapter.cc
-            src/velocity_adapter.cc src/vae_tracking_adapter.cc src/anchor_contract.cc
+            src/velocity_adapter.cc src/anchor_contract.cc
             src/x2_kinematics.cc ${X2_ORT_SOURCES}
     LIBS onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen pthread)
 
@@ -516,34 +426,9 @@ if(BUILD_TESTING)
   target_link_libraries(x2_parity_harness onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen)
   target_include_directories(x2_parity_harness PRIVATE include)
 
-  x2_add_test(x2_vae_core_tests
-    SOURCES tests/vae_core_tests.cc ${X2_VAE_SOURCES} src/policy_catalog.cc
-    LIBS yaml-cpp Eigen3::Eigen)
-
-  # vae_tracking runtime boundary: request immutability, one accepted step per request, the
-  # reference-clock advancement order, entry/switch reset, the endpoint hold, the engagement
-  # refusals and the simulation harness-release gate. ROS-free on purpose: it links the same
-  # runtime_policy_logic.cc the controller uses, so the 500 Hz rules are testable without a node.
-  x2_add_test(x2_vae_runtime_tests
-    SOURCES tests/vae_runtime_tests.cc ${X2_VAE_SOURCES}
-    LIBS yaml-cpp Eigen3::Eigen)
-
-  add_executable(x2_vae_loader_gate
-    tests/vae_loader_gate.cc ${X2_POLICY_STACK_SOURCES} ${X2_ORT_SOURCES})
-  target_link_libraries(x2_vae_loader_gate onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen)
-  target_include_directories(x2_vae_loader_gate PRIVATE include)
-
-  # Packaged-bundle integration preflight: the exact production launch path --check-config uses,
-  # run against a policy store produced by cross-aarch64/container/package_policy_assets.py from
-  # the export fixture bundle. Not a ctest because it needs that externally prepared store;
-  # tests/run_vae_packaged_preflight.sh owns the store and the comparison.
-  add_executable(x2_vae_packaged_preflight
-    tests/vae_packaged_preflight.cc ${X2_POLICY_STACK_SOURCES} ${X2_ORT_SOURCES})
-  target_link_libraries(x2_vae_packaged_preflight onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen)
-  target_include_directories(x2_vae_packaged_preflight PRIVATE include)
-
   x2_add_test(x2_ort_provider_config_tests
     SOURCES tests/ort_provider_config_tests.cc src/hardware_config.cc src/hardware_config_safety.cc
+            src/hardware_config_retired.cc
             src/hardware_config_ball.cc src/twist_command_source.cc
             src/mocap_ball_adapter.cc src/tennis_frame.cc
     LIBS yaml-cpp Eigen3::Eigen)
@@ -552,142 +437,6 @@ if(BUILD_TESTING)
     SOURCES tests/ort_session_options_tests.cc src/ort_session_options.cc
     LIBS onnxruntime::onnxruntime
     ARGS ${CMAKE_CURRENT_SOURCE_DIR}/config/rl_model/x2_velocity_standing.onnx)
-
-  # The D5 sources are plain C++17 with ONNX Runtime and yaml-cpp, exactly like the other
-  # ROS-free test targets here: the whole lane is testable without a node.
-  x2_add_test(x2_diffusion_numerics_tests
-    SOURCES tests/diffusion_numerics_tests.cc ${X2_D5_NUMERICS_SOURCES} ${X2_ORT_SOURCES}
-    LIBS onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen)
-
-  # Lane A pure guidance suite: reference/table validation, one-time alignment and the frozen
-  # 16/30 target selection.  ROS-free and ORT-free: it links only the new guidance module and
-  # yaml-cpp (the bundle descriptor it consumes is plain data, no closure loader is needed).
-  # It names src/diffusion_guidance.cc directly instead of taking X2_D5_RUNTIME_SOURCES, which
-  # would also pull src/diffusion_runtime.cc into a suite that tests neither.  The file is also a
-  # member of that group, so the two places must agree.
-  x2_add_test(x2_diffusion_guidance_tests
-    SOURCES tests/diffusion_guidance_tests.cc src/diffusion_guidance.cc
-    LIBS yaml-cpp Eigen3::Eigen)
-
-  # Numeric harness: consumes the frozen x2-d5-numeric-fixture-v1 JSON plus command-line ONNX
-  # paths. Not a ctest: the fixture and the real graphs live outside the package (see the
-  # bundle lane's tooling and ../evidence/real-assets).
-  add_executable(x2_diffusion_numeric_harness
-    tests/diffusion_numeric_harness.cc ${X2_D5_NUMERICS_SOURCES} ${X2_ORT_SOURCES})
-  target_link_libraries(x2_diffusion_numeric_harness onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen)
-  target_include_directories(x2_diffusion_numeric_harness PRIVATE include)
-
-  # The planner-worker fixture substitutes a deterministic sampler at link time; the runtime
-  # suite drives the REAL spawned child process through it.
-  # The substituted sampler keeps the pure velocity-guidance unit linked: the worker and the owner
-  # runtime both need it, and it carries no ORT session.
-  add_executable(x2_diffusion_planner_fixture
-    tests/diffusion_planner_fixture.cc ${X2_D5_RUNTIME_SOURCES}
-    src/diffusion_velocity_guidance.cc ${X2_D5_WORKER_SOURCES})
-  target_link_libraries(x2_diffusion_planner_fixture yaml-cpp Eigen3::Eigen pthread)
-  target_include_directories(x2_diffusion_planner_fixture PRIVATE include)
-
-  # The spawned-worker case needs a unix-socket path under the 108-byte sun_path limit.  The
-  # suite derives one from its fixture path when no channel argument is given, which a deep
-  # build/install directory would push over the limit, so CTest passes an explicit SHORT private
-  # path.  Override the cache variable when several instances of this target run at the same
-  # time on one host.
-  set(X2_D5_TEST_SOCKET "/tmp/x2d5_runtime.s" CACHE STRING
-      "Short private unix-socket path for the diffusion runtime tests (< 108 bytes)")
-  # src/diffusion_velocity_guidance.cc is named here because the owner runtime measures an accepted
-  # plan with it; the sampler that also uses it (src/diffusion_numerics.cc) is not linked, exactly as
-  # before.
-  x2_add_test(x2_diffusion_runtime_tests
-    SOURCES tests/diffusion_runtime_codec_tests.cc
-            tests/diffusion_runtime_scheduler_tests.cc
-            tests/diffusion_runtime_guidance_tests.cc
-            tests/diffusion_runtime_history_tests.cc
-            tests/diffusion_runtime_trace_tests.cc
-            tests/diffusion_runtime_tests_main.cc
-            ${X2_D5_RUNTIME_SOURCES}
-            src/diffusion_velocity_guidance.cc
-    LIBS yaml-cpp Eigen3::Eigen pthread
-    ARGS $<TARGET_FILE:x2_diffusion_planner_fixture> "${X2_D5_TEST_SOCKET}")
-
-  x2_add_test(x2_diffusion_sim_provider_tests
-    SOURCES tests/diffusion_sim_provider_tests.cc src/diffusion_sim_provider.cc
-    LIBS pthread
-    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/../../shim/include)
-
-  # The bundle suite loads a structural fixture tree (fixture_root) and mutates copies of it in
-  # a scratch directory.  Both are build outputs: the fixture comes from the package's own
-  # generator, so a fresh checkout runs the suite with no externally prepared asset and no
-  # fixture path baked into the package.
-  set(X2_D5_BUNDLE_FIXTURE_DIR "${CMAKE_CURRENT_BINARY_DIR}/diffusion_bundle_fixture")
-  set(X2_D5_BUNDLE_SCRATCH_DIR "${CMAKE_CURRENT_BINARY_DIR}/diffusion_bundle_scratch")
-  # The generator writes manifest.json last, so that file is the fixture's up-to-date stamp.
-  add_custom_command(
-    OUTPUT "${X2_D5_BUNDLE_FIXTURE_DIR}/manifest.json"
-    COMMAND ${CMAKE_COMMAND} -E rm -rf "${X2_D5_BUNDLE_FIXTURE_DIR}"
-    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/diffusion_d5/make_bundle_fixture.py"
-            "${X2_D5_BUNDLE_FIXTURE_DIR}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/diffusion_d5/make_bundle_fixture.py"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tools/diffusion_d5/guidance_reference.py"
-    COMMENT "Generating the D5 diffusion-bundle fixture")
-  add_custom_target(x2_diffusion_bundle_fixture
-    DEPENDS "${X2_D5_BUNDLE_FIXTURE_DIR}/manifest.json")
-
-  # The optional third argument is a real-source closure that only the private bundle lane can
-  # build, so CTest passes the two arguments the generated fixture satisfies.
-  x2_add_test(x2_diffusion_bundle_tests
-    SOURCES tests/diffusion_bundle_tests.cc ${X2_VAE_SOURCES}
-            src/diffusion_bundle.cc src/hardware_config.cc src/hardware_config_safety.cc
-            src/hardware_config_ball.cc src/twist_command_source.cc
-            src/mocap_ball_adapter.cc src/tennis_frame.cc
-            src/policy_catalog.cc
-    LIBS yaml-cpp Eigen3::Eigen
-    ARGS "${X2_D5_BUNDLE_FIXTURE_DIR}" "${X2_D5_BUNDLE_SCRATCH_DIR}")
-  add_dependencies(x2_diffusion_bundle_tests x2_diffusion_bundle_fixture)
-
-  # Encoder-reference-width fixture: synthetic zero-weight graphs that declare reference[1,68] and
-  # reference[1,130].  They are stand-ins for a trained encoder, so the loader's width binding can
-  # be driven at both widths without the exporter or a model store.
-  set(X2_D5_ENCODER_FIXTURE_DIR "${CMAKE_CURRENT_BINARY_DIR}/diffusion_encoder_fixture")
-  add_custom_command(
-    OUTPUT "${X2_D5_ENCODER_FIXTURE_DIR}/synthetic_encoder_130.onnx"
-    COMMAND ${CMAKE_COMMAND} -E rm -rf "${X2_D5_ENCODER_FIXTURE_DIR}"
-    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/diffusion_d5/make_encoder_fixture.py"
-            "${X2_D5_ENCODER_FIXTURE_DIR}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/diffusion_d5/make_encoder_fixture.py"
-    COMMENT "Generating the encoder-reference-width fixture graphs")
-  add_custom_target(x2_diffusion_encoder_fixture
-    DEPENDS "${X2_D5_ENCODER_FIXTURE_DIR}/synthetic_encoder_130.onnx")
-
-  # The loaded VAE contract declares the reference width and the encoder graph must match it.  The
-  # contracts come from the bundle fixture's valid case, the graphs from the fixture above.
-  x2_add_test(x2_diffusion_encoder_width_tests
-    SOURCES tests/diffusion_encoder_width_tests.cc ${X2_D5_NUMERICS_SOURCES} ${X2_ORT_SOURCES}
-            src/vae_tracking_adapter.cc src/policy_adapter.cc src/anchor_contract.cc
-            src/x2_kinematics.cc
-    LIBS onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen
-    ARGS "${X2_D5_ENCODER_FIXTURE_DIR}" "${X2_D5_BUNDLE_FIXTURE_DIR}/valid")
-  add_dependencies(x2_diffusion_encoder_width_tests x2_diffusion_encoder_fixture
-                   x2_diffusion_bundle_fixture)
-
-  # The installed bundle is intentionally external to this source worktree.  Override this
-  # cache path when the measurement runs from a different checkout or install.
-  # The D5 preload measurement was removed with its only bundle (tennis-d5-cpu).  It
-  # measured planner preload latency against that bundle; without a bundle it cannot run.
-
-  # Integration lane: catalog/loader/config refusal, the real-model offline path and the
-  # production DiffusionRunner backend (bootstrap -> warmup -> activate -> Produce) against
-  # the REAL closure and the deterministic sibling worker. Not a ctest: it needs the externally
-  # prepared closure and worker binary, which are passed as command-line arguments; a missing
-  # asset is a hard failure, never a synthetic substitute.
-  add_executable(x2_diffusion_integration_tests
-    tests/diffusion_integration_tests.cc
-    ${X2_POLICY_STACK_SOURCES} ${X2_ORT_SOURCES} ${X2_D5_SOURCES}
-    src/diffusion_controller_lane.cc src/diffusion_controller_lane_reference.cc
-    src/diffusion_lane_backend.cc
-    src/diffusion_runner.cc src/plan_runner.cc src/diffusion_sim_provider.cc
-    src/joint_command_pipeline.cc src/safety_supervisor.cc)
-  target_link_libraries(x2_diffusion_integration_tests onnxruntime::onnxruntime yaml-cpp Eigen3::Eigen pthread)
-  target_include_directories(x2_diffusion_integration_tests PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/../../shim/include)
 
   # Source-size gate: fails when a file under src/ or include/ passes its line limit, or a
   # function definition passes its own limit, and no entry in tools/structure_allowlist.json
@@ -698,10 +447,10 @@ if(BUILD_TESTING)
             --root ${CMAKE_CURRENT_SOURCE_DIR})
 
   # Build-system contract: every target that a host-side tool compiles itself must still have a
-  # source list the parser can read.  The consumers are build_controller.sh --test
-  # (x2_hardware_logic_tests) and the two VAE gate scripts.  A refactor that changes how a target
-  # is declared, or that hides its sources behind a group the parser cannot expand, fails here
-  # instead of breaking a script that no ctest runs.
+  # source list the parser can read.  The consumer is build_controller.sh --test
+  # (x2_hardware_logic_tests, x2_joint_history_tests and x2_twist_command_source_tests).  A
+  # refactor that changes how a target is declared, or that hides its sources behind a group the
+  # parser cannot expand, fails here instead of breaking a script that no ctest runs.
   add_test(NAME cmake_targets_parse
     COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/cmake_target_sources.py
             --cmake ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt --self-check)
@@ -710,13 +459,6 @@ if(BUILD_TESTING)
   # quiet regression inside the checker would still print PASS while measuring nothing.
   add_test(NAME structure_check_selftest
     COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_structure.py)
-
-  # Pure root-velocity guidance: the closed-form cost gradient against central differences,
-  # the sparsity and clean-mask boundary, the L2 clip and the two families' sigma^2 selectors.
-  # ROS-free, ORT-free and packer-free: the unit takes only a token window, the clean mask and
-  # the spec, so this target links exactly one source file.
-  x2_add_test(x2_diffusion_velocity_guidance_tests
-    SOURCES tests/diffusion_velocity_guidance_tests.cc src/diffusion_velocity_guidance.cc)
 
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights

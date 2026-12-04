@@ -5,7 +5,7 @@
 // the Euler grid from `(max_level, steps)` instead of trusting a declared ladder.
 //
 // The SHA-256 implementation, the canonical-path containment rule and the bounded file reader are
-// copies of the file-local helpers in `diffusion_bundle.cc`, which is frozen for this lane: they
+// copies of the frozen file-local helpers the former plan bundle used: they
 // are small, self-contained and must produce the identical digest and the identical refusal.
 
 #include "x2_rl_deploy_controller/joint_pose_bundle.h"
@@ -56,7 +56,7 @@ std::string Lowercase(std::string value)
   return value;
 }
 
-/// SHA-256 over the exact bytes the loader consumes.  Copy of the `diffusion_bundle.cc` helper,
+/// SHA-256 over the exact bytes the loader consumes.  Copy of the frozen bundle helper,
 /// which is file-local and frozen; the closure must not depend on the policy loader.
 class Sha256
 {

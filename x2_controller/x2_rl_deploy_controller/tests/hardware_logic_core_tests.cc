@@ -1383,64 +1383,6 @@ void TestTrackingAdapter()
   }
 
   {
-    // hardware.root_state block (Stage A): defaults, parsing, and fail-closed validation.
-    const std::string cfg_dir = "/tmp/x2_hw_root_state_cfg";
-    ::mkdir(cfg_dir.c_str(), 0755);
-    { std::ofstream f(cfg_dir + "/model.onnx", std::ios::trunc); f << "x"; }
-    const std::string path = cfg_dir + "/cfg.yaml";
-    {
-      std::ofstream f(path, std::ios::trunc);
-      f << "robot: {firmware: f}\n"
-           "policy: {adapter: velocity, path: model.onnx}\n"
-           "hardware:\n"
-           "  root_state:\n"
-           "    topic: /x2_root_state/odometry\n"
-           "    diagnostics_topic: /x2_root_state/diagnostics\n"
-           "    max_age_ms: 100\n"
-           "    require_ready: true\n"
-           "    diagnostics_timeout_ms: 2500\n";
-    }
-    HardwareConfigLoad load;
-    CHECK(LoadHardwareConfig(path, &load));
-    CHECK(load.errors.empty());
-    CHECK(load.config.root_state.configured);
-    CHECK(load.config.root_state.topic == "/x2_root_state/odometry");
-    CHECK(load.config.root_state.diagnostics_topic == "/x2_root_state/diagnostics");
-    CHECK(load.config.root_state.max_age_ms == 100);
-    CHECK(load.config.root_state.require_ready);
-    CHECK(load.config.root_state.diagnostics_timeout_ms == 2500);
-
-    // Defaults with no block: not configured (nothing is subscribed), documented limits.
-    const std::string minimal = cfg_dir + "/minimal.yaml";
-    {
-      std::ofstream f(minimal, std::ios::trunc);
-      f << "robot: {firmware: f}\n"
-           "policy: {adapter: velocity, path: model.onnx}\n";
-    }
-    HardwareConfigLoad mload;
-    CHECK(LoadHardwareConfig(minimal, &mload));
-    CHECK(mload.errors.empty());
-    CHECK(!mload.config.root_state.configured);
-    CHECK(mload.config.root_state.max_age_ms == 100);
-    CHECK(mload.config.root_state.diagnostics_timeout_ms == 3000);
-    CHECK(mload.config.root_state.require_ready);
-
-    // A non-positive diagnostics timeout fails closed.
-    const std::string bad = cfg_dir + "/bad.yaml";
-    {
-      std::ofstream f(bad, std::ios::trunc);
-      f << "robot: {firmware: f}\n"
-           "policy: {adapter: velocity, path: model.onnx}\n"
-           "hardware: {root_state: {diagnostics_timeout_ms: 0}}\n";
-    }
-    HardwareConfigLoad bload;
-    CHECK(!LoadHardwareConfig(bad, &bload));
-    bool found = false;
-    for (const auto &e : bload.errors) found |= (e.find("diagnostics_timeout_ms") != std::string::npos);
-    CHECK(found);
-  }
-
-  {
     // Evidence CSV schema: the header must describe every field of every row even when the
     // run starts before the first inference. The header used to come from the first ring
     // sample, so a command run lost the whole act block and every row came out wider than
@@ -1486,18 +1428,16 @@ void TestTrackingAdapter()
 
   {
     // Recorder owner identity: the manager owner names the policy. The refactored build kept
-    // reading the retired control-loop snapshot, so every record read "standing" while a VAE or
-    // D5 bundle was running. These assertions pin the mapping for every manager owner. The
+    // reading the retired control-loop snapshot, so every record read "standing" while a named
+    // policy bundle was running. These assertions pin the mapping for every manager owner. The
     // STANDING family's two owners keep two identities: JOINT_DEFAULT runs no inference and is
     // never reported as standing-policy inference.
     CHECK(ManagerEvidenceIdentity("standing", false, "") == "standing");
     CHECK(ManagerEvidenceIdentity("joint_default", false, "") == "joint_default");
     CHECK(ManagerEvidenceIdentity("tracking", false, "") == "tracking");
     CHECK(ManagerEvidenceIdentity("vendor", false, "") == "vendor_tracking");
-    CHECK(ManagerEvidenceIdentity("vae", false, "") == "vae_tracking");
-    CHECK(ManagerEvidenceIdentity("diffusion", false, "") == "diffusion_tracking");
-    CHECK(ManagerEvidenceIdentity("vae", true, "vgk_bundle") == "vgk_bundle");
-    CHECK(ManagerEvidenceIdentity("diffusion", true, "d5_bundle") == "d5_bundle");
+    CHECK(ManagerEvidenceIdentity("joint_pose", false, "") == "joint_pose_tracking");
+    CHECK(ManagerEvidenceIdentity("joint_pose", true, "jp_bundle") == "jp_bundle");
     CHECK(ManagerEvidenceIdentity("standing", true, "vgk_bundle") == "standing");
     CHECK(ManagerEvidenceIdentity("joint_default", true, "vgk_bundle") == "joint_default");
     CHECK(ManagerEvidenceIdentity("", true, "vgk_bundle").empty());
@@ -1510,8 +1450,8 @@ void TestTrackingAdapter()
     CHECK(std::string(PolicyFamilyLabel(PolicyFamilyId::STANDING)) == "standing");
     CHECK(std::string(PolicyFamilyLabel(PolicyFamilyId::TRACKING)) == "tracking");
     CHECK(std::string(PolicyFamilyLabel(PolicyFamilyId::VENDOR_TRACKING)) == "vendor_tracking");
-    CHECK(std::string(PolicyFamilyLabel(PolicyFamilyId::VAE_TRACKING)) == "vae_tracking");
-    CHECK(std::string(PolicyFamilyLabel(PolicyFamilyId::DIFFUSION_TRACKING)) == "diffusion_tracking");
+    CHECK(std::string(PolicyFamilyLabel(PolicyFamilyId::JOINT_POSE_TRACKING)) == "joint_pose_tracking");
+    CHECK(std::string(PolicyFamilyLabel(PolicyFamilyId::TENNIS)) == "tennis");
     const EvidenceSample sample;
     CHECK(sample.active_policy_identity == PolicyFamilyLabel(PolicyFamilyId::STANDING));
   }
@@ -1538,10 +1478,10 @@ void TestTrackingAdapter()
     // successor with a new generation. The record must take the successor's payload, not the
     // predecessor's.
     cache.Clear();
-    cache.Set("vae", std::vector<double>(79, 0.25));
+    cache.Set("joint_pose", std::vector<double>(79, 0.25));
     const ManagerEvidenceBundle post = ResolveManagerEvidenceBundle(
-        cache, "vae", true, "vgk_bundle", 6, std::vector<double>(31, 0.2), 41, 1.9);
-    CHECK(post.identity == "vgk_bundle");
+        cache, "joint_pose", true, "jp_bundle", 6, std::vector<double>(31, 0.2), 41, 1.9);
+    CHECK(post.identity == "jp_bundle");
     CHECK(post.engagement_generation == 6);
     CHECK(post.has_observation);
     CHECK(post.observation.size() == 79);
@@ -1551,8 +1491,8 @@ void TestTrackingAdapter()
     // Missing this-tick input: absent, never the predecessor's or a prior tick's vector.
     cache.Clear();
     const ManagerEvidenceBundle missing = ResolveManagerEvidenceBundle(
-        cache, "vae", true, "vgk_bundle", 6, std::vector<double>(31, 0.2), 42, 1.9);
-    CHECK(missing.identity == "vgk_bundle");
+        cache, "joint_pose", true, "jp_bundle", 6, std::vector<double>(31, 0.2), 42, 1.9);
+    CHECK(missing.identity == "jp_bundle");
     CHECK(!missing.has_observation);
     CHECK(missing.observation.empty());
 
@@ -1592,7 +1532,7 @@ void TestTrackingAdapter()
     sample.state = 5;
     sample.inference_ms = 1.75;
     sample.inference_seq = 42;
-    sample.active_policy_identity = ManagerEvidenceIdentity("diffusion", true, "d5_bundle");
+    sample.active_policy_identity = ManagerEvidenceIdentity("joint_pose", true, "jp_bundle");
     sample.engagement_generation = 7;
     sample.observation.assign(79, 0.5F);
     sample.true_observation_width = 79;
@@ -1624,7 +1564,7 @@ void TestTrackingAdapter()
     std::string row;
     std::getline(f, row);
     CHECK(!row.empty());
-    CHECK(CsvField(row, col_identity) == "d5_bundle");
+    CHECK(CsvField(row, col_identity) == "jp_bundle");
     CHECK(CsvField(row, col_generation) == "7");
     CHECK(CsvField(row, col_width) == "79");
     CHECK_NEAR(std::atof(CsvField(row, col_inference).c_str()), 1.75, 1e-9);
@@ -2700,102 +2640,6 @@ void TestPelvisBuildObservation()
   }
 }
 
-void TestVelocityGuidanceConsole()
-{
-  // ------------------------------------------- root-velocity guidance console (a+9) ----
-  {
-    // a+7's refusal order plus the configuration gate.  A refused request never arms the console,
-    // so this pure classifier is the one place the order is decided.
-    CHECK(ClassifyVelocityGuidanceRequest(false, true, false, false, false, false) ==
-          VelocityGuidanceRequestVerdict::REFUSE_NOT_CONFIGURED);
-    CHECK(ClassifyVelocityGuidanceRequest(true, false, false, false, false, false) ==
-          VelocityGuidanceRequestVerdict::REFUSE_NOT_ENABLED);
-    CHECK(ClassifyVelocityGuidanceRequest(true, true, true, false, false, false) ==
-          VelocityGuidanceRequestVerdict::REFUSE_OBSERVE_ONLY);
-    CHECK(ClassifyVelocityGuidanceRequest(true, true, false, true, false, false) ==
-          VelocityGuidanceRequestVerdict::REFUSE_LATCHED);
-    CHECK(ClassifyVelocityGuidanceRequest(true, true, false, false, true, false) ==
-          VelocityGuidanceRequestVerdict::REFUSE_ALREADY_ENGAGED);
-    CHECK(ClassifyVelocityGuidanceRequest(true, true, false, false, false, true) ==
-          VelocityGuidanceRequestVerdict::REFUSE_REQUEST_QUEUED);
-    CHECK(ClassifyVelocityGuidanceRequest(true, true, false, false, false, false) ==
-          VelocityGuidanceRequestVerdict::QUEUE);
-    // A bundle whose configuration does not admit the mode is refused by the config gate, even
-    // when every runtime condition would admit it.
-    CHECK(ClassifyVelocityGuidanceRequest(true, false, true, true, true, true) ==
-          VelocityGuidanceRequestVerdict::REFUSE_NOT_ENABLED);
-    CHECK(std::string(VelocityGuidanceRequestVerdictText(
-                          VelocityGuidanceRequestVerdict::REFUSE_NOT_CONFIGURED))
-              .find("no diffusion bundle") != std::string::npos);
-    CHECK(std::string(VelocityGuidanceRequestVerdictText(
-                          VelocityGuidanceRequestVerdict::REFUSE_NOT_ENABLED))
-              .find("velocity_guidance") != std::string::npos);
-    CHECK(std::string(VelocityGuidanceRequestVerdictText(
-                          VelocityGuidanceRequestVerdict::REFUSE_OBSERVE_ONLY))
-              .find("observe-only") != std::string::npos);
-    CHECK(std::string(VelocityGuidanceRequestVerdictText(VelocityGuidanceRequestVerdict::REFUSE_LATCHED))
-              .find("latched") != std::string::npos);
-    CHECK(std::string(VelocityGuidanceRequestVerdictText(
-                          VelocityGuidanceRequestVerdict::REFUSE_ALREADY_ENGAGED))
-              .find("already engaged") != std::string::npos);
-    CHECK(std::string(VelocityGuidanceRequestVerdictText(
-                          VelocityGuidanceRequestVerdict::REFUSE_REQUEST_QUEUED))
-              .find("already queued") != std::string::npos);
-  }
-  {
-    // The modal guard.  While armed, w/a/s/d are consumed and mapped, so 's' cannot print status.
-    // 'a' is both the left key and the arm prefix, so it opens the arm window too: a+3..a+8 stay
-    // reachable while the mode is armed.  0/1/2 (and h) stay NORMAL, so the stop and the
-    // JOINT_DEFAULT reset always reach the switch below the guard.
-    using x2::d5::VelocityGuidanceDirection;
-    VelocityGuidanceDirection direction = VelocityGuidanceDirection::RIGHT;
-    CHECK(RouteVelocityGuidanceConsoleKey(false, 'w', &direction) ==
-          VelocityGuidanceConsoleRoute::NORMAL);
-    CHECK(direction == VelocityGuidanceDirection::RIGHT);
-    CHECK(RouteVelocityGuidanceConsoleKey(true, 'w', &direction) ==
-          VelocityGuidanceConsoleRoute::SET_DIRECTION);
-    CHECK(direction == VelocityGuidanceDirection::FORWARD);
-    CHECK(RouteVelocityGuidanceConsoleKey(true, 's', &direction) ==
-          VelocityGuidanceConsoleRoute::SET_DIRECTION);
-    CHECK(direction == VelocityGuidanceDirection::BACKWARD);
-    CHECK(RouteVelocityGuidanceConsoleKey(true, 'a', &direction) ==
-          VelocityGuidanceConsoleRoute::ARM_SET_DIRECTION);
-    CHECK(direction == VelocityGuidanceDirection::LEFT);
-    CHECK(RouteVelocityGuidanceConsoleKey(true, 'd', &direction) ==
-          VelocityGuidanceConsoleRoute::SET_DIRECTION);
-    CHECK(direction == VelocityGuidanceDirection::RIGHT);
-    // The arm-prefix and status spellings are direction keys in this mode, either case; only 'a'
-    // also opens the arm window.
-    CHECK(RouteVelocityGuidanceConsoleKey(true, 'A', &direction) ==
-          VelocityGuidanceConsoleRoute::ARM_SET_DIRECTION);
-    CHECK(direction == VelocityGuidanceDirection::LEFT);
-    CHECK(RouteVelocityGuidanceConsoleKey(true, 'S', &direction) ==
-          VelocityGuidanceConsoleRoute::SET_DIRECTION);
-    CHECK(direction == VelocityGuidanceDirection::BACKWARD);
-    CHECK(RouteVelocityGuidanceConsoleKey(true, 'W', &direction) ==
-          VelocityGuidanceConsoleRoute::SET_DIRECTION);
-    CHECK(direction == VelocityGuidanceDirection::FORWARD);
-    CHECK(RouteVelocityGuidanceConsoleKey(true, 'D', &direction) ==
-          VelocityGuidanceConsoleRoute::SET_DIRECTION);
-    CHECK(direction == VelocityGuidanceDirection::RIGHT);
-    const char pass_through[] = {'0', '1', '2', 'h', 'H', '?', '\n'};
-    for (const char key : pass_through) {
-      direction = VelocityGuidanceDirection::LEFT;
-      CHECK(RouteVelocityGuidanceConsoleKey(true, key, &direction) ==
-            VelocityGuidanceConsoleRoute::NORMAL);
-      CHECK(direction == VelocityGuidanceDirection::LEFT);
-    }
-    CHECK(std::string(VelocityGuidanceDirectionName(VelocityGuidanceDirection::FORWARD)) ==
-          "forward");
-    CHECK(std::string(VelocityGuidanceDirectionName(VelocityGuidanceDirection::BACKWARD)) ==
-          "backward");
-    CHECK(std::string(VelocityGuidanceDirectionName(VelocityGuidanceDirection::LEFT)) ==
-          "left");
-    CHECK(std::string(VelocityGuidanceDirectionName(VelocityGuidanceDirection::RIGHT)) ==
-          "right");
-  }
-}
-
 using x2_test::g_failures;
 
 int main()
@@ -2828,9 +2672,6 @@ int main()
   TestSharedValidatorInValidate();
   TestYawAlignmentQuaternionNormalization();
   TestPelvisBuildObservation();
-  TestGuidanceReferenceMenu();
-  TestHardwareStateHandoverGate();
-  TestVelocityGuidanceConsole();
 
   if (g_failures == 0) {
     std::printf("hardware logic tests: all passed\n");

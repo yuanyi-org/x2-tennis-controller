@@ -145,32 +145,13 @@ bool HashFile(const fs::path &path, std::string *hash, std::string *error)
   *hash = output.str(); return true;
 }
 
-// The directory-bundle families the resolver can select.  The two D5 families share one closure,
-// one payload kind and one lane; the joint-pose family has its own descriptor and closure.  Only
-// the family is read here; the full structural, schema and hash validation belongs to
-// LoadDiffusionBundleClosure and LoadJointPoseBundleClosure.
-constexpr char kDiffusionFamily[] = "diffusion_tracking";
-constexpr char kFlowFamily[] = "flow_tracking";
+// The directory-bundle family the resolver can select: the joint-pose family has its own
+// descriptor and closure.  Only the family is read here; the full structural, schema and hash
+// validation belongs to LoadJointPoseBundleClosure.
 const std::string kJointPoseFamily = x2::joint_pose::kJointPoseBundleFamily;
 
-bool IsVaeDescriptor(const fs::path &path)
-{
-  try {
-    const YAML::Node root = YAML::LoadFile(path.string());
-    if (!root.IsMap()) return false;
-    const int version = root["version"].as<int>(0);
-    return (version == 2 || version == 3) && root["format"].as<std::string>("") == "mjlab-vae-tracking" && root["family"].as<std::string>("") == "vae_tracking";
-  } catch (const YAML::Exception &) {
-    return false;
-  }
-}
-
-/// The family `directory` declares when it holds a directory bundle descriptor, or an empty
-/// string when it is not a directory bundle at all.  A bundle is a JSON descriptor that declares
-/// the frozen `diffusion_tracking` or `flow_tracking` family, or the `joint_pose_tracking` family.
-/// Ordinary VAE asset directories (a legacy descriptor plus its files) are never a directory
-/// bundle.  Only the family is read here; the full structural, schema and hash validation belongs
-/// to the family's own closure loader.
+/// The family `directory` declares when it holds a joint-pose descriptor, or an empty string
+/// when it is not a directory bundle at all.
 std::string BundleDirectoryFamily(const fs::path &directory)
 {
   std::error_code ec;
@@ -181,17 +162,12 @@ std::string BundleDirectoryFamily(const fs::path &directory)
     const YAML::Node root = YAML::LoadFile(descriptor.string());
     if (!root.IsMap()) return std::string();
     const std::string family = root["family"].as<std::string>("");
-    if (family == kDiffusionFamily || family == kFlowFamily || family == kJointPoseFamily) return family;
+    if (family == kJointPoseFamily) return family;
   } catch (const YAML::Exception &) {
   }
   return std::string();
 }
 
-/// True when the descriptor family is the flow family, which means the Euler x0 update rule.  The
-/// descriptor family is the only source of the sampler question in the resolver, so the reported
-/// family label and the flow refusals cannot disagree.
-bool IsFlowBundleFamily(const std::string &family) { return family == kFlowFamily; }
-bool IsJointPoseBundleFamily(const std::string &family) { return family == kJointPoseFamily; }
 bool ParseMap(const YAML::Node &node, const std::set<std::string> &allowed, const std::string &where, std::string *error)
 {
 
@@ -287,9 +263,6 @@ const char *PolicyFamilyName(PolicyFamily family)
 {
   if (family == PolicyFamily::VELOCITY) return "velocity";
   if (family == PolicyFamily::TRACKING) return "tracking";
-  if (family == PolicyFamily::VAE_TRACKING) return "vae_tracking";
-  if (family == PolicyFamily::DIFFUSION_TRACKING) return "diffusion_tracking";
-  if (family == PolicyFamily::FLOW_TRACKING) return "flow_tracking";
   if (family == PolicyFamily::JOINT_POSE_TRACKING) return "joint_pose_tracking";
   return "vendor_tracking";
 }
@@ -299,39 +272,12 @@ PolicyFamilyId PolicyFamilyIdFromCatalog(PolicyFamily family)
   switch (family) {
     case PolicyFamily::VELOCITY: return PolicyFamilyId::STANDING;
     case PolicyFamily::TRACKING: return PolicyFamilyId::TRACKING;
-    case PolicyFamily::VAE_TRACKING: return PolicyFamilyId::VAE_TRACKING;
     case PolicyFamily::VENDOR_TRACKING: return PolicyFamilyId::VENDOR_TRACKING;
-    case PolicyFamily::DIFFUSION_TRACKING: return PolicyFamilyId::DIFFUSION_TRACKING;
-    case PolicyFamily::FLOW_TRACKING: return PolicyFamilyId::FLOW_TRACKING;
     case PolicyFamily::JOINT_POSE_TRACKING: return PolicyFamilyId::JOINT_POSE_TRACKING;
   }
   throw std::runtime_error("no policy-family host id for this catalog family");
 }
 
-std::string FlowEngagementRefusal(bool flow_sampler, const FlowEngagementOptions &options)
-{
-  if (!flow_sampler) return std::string();
-  // A selected guidance reference is NOT refused.  The guided engagement only fixes future state
-  // rows in the request window, and both samplers restore those rows identically, so the flow
-  // grid serves a reference clip unchanged.  What stays refused are the reference-driven HISTORY
-  // options: they drive the command path through the reference VAE before warmup, a bootstrap the
-  // flow engagement does not certify.
-  if (options.reference_pairs_start) {
-    return "a flow_tracking bundle refuses history_init: reference_pairs: the frozen reference "
-           "roll-out would drive the command path through the reference VAE before warmup.  Use "
-           "history_init: zero_fill, init_noise_k1000 or plan_chain";
-  }
-  if (options.history_injection) {
-    return "a flow_tracking bundle refuses history_init: encode_reference: the eight past rows "
-           "would carry the reference clip instead of an absent-row start.  Use history_init: "
-           "zero_fill, init_noise_k1000 or plan_chain";
-  }
-  if (options.current_state_from_reference) {
-    return "a flow_tracking bundle refuses current_state_source: reference: the current row would "
-           "carry the reference clip's own state instead of the measured pose";
-  }
-  return std::string();
-}
 const char *ResolvedPolicyModeName(ResolvedPolicyMode mode) { return mode == ResolvedPolicyMode::NAMED ? "named" : "legacy"; }
 
 bool ResolvePolicyStoreDirectory(const HardwareConfig &config, const std::string &policy_dir_override,
@@ -371,30 +317,9 @@ bool ListPolicyCatalog(const std::string &store_directory, std::vector<PolicyCat
     if (item.valid) { std::ifstream file(canonical, std::ios::binary); if (!file.good()) { item.valid = false; item.diagnostic = "policy candidate is unreadable"; } else item.model_path = canonical.string(); }
     entries->push_back(item);
   }
-  std::error_code yaml_ec;
-  fs::directory_iterator yaml_iterator(store, yaml_ec);
-  if (!yaml_ec) {
-    for (const fs::directory_entry &entry : yaml_iterator) {
-      if (entry.path().extension() != ".yaml") continue;
-      YAML::Node root;
-      try { root = YAML::LoadFile(entry.path().string()); } catch (...) { continue; }
-      if (!root["version"] || !root["format"] || !root["family"] ||
-          root["format"].as<std::string>("") != "mjlab-vae-tracking" ||
-          root["family"].as<std::string>("") != "vae_tracking") continue;
-      PolicyCatalogEntry item; item.name = entry.path().stem().string(); item.family = PolicyFamily::VAE_TRACKING;
-      item.descriptor_path = entry.path().string(); item.model_path = item.descriptor_path;
-      try { item.vae_members = root["version"].as<int>(0) == 3 && root["members"] && root["members"].IsSequence() ? static_cast<int>(root["members"].size()) : 1; } catch (const YAML::Exception &) { item.vae_members = 1; }
-      fs::path canonical;
-      item.valid = IsShortName(item.name) && CanonicalContainedRegular(store, entry.path(), "VAE descriptor", &canonical, &item.diagnostic);
-      if (item.valid) item.descriptor_path = item.model_path = canonical.string();
-      entries->push_back(item);
-    }
-  }
-  // D5 simulation bundles: one directory per policy that holds descriptor.json and the exact
-  // asset closure it declares.  The descriptor family is reported truthfully: a `flow_tracking`
-  // bundle is never labelled a diffusion bundle.  A directory that also claims the same name as a
-  // PPO .onnx or a VAE .yaml sidecar is reported invalid (duplicate identity), never silently
-  // preferred.
+  // Joint-pose bundles: one directory per policy that holds descriptor.json and the exact asset
+  // closure it declares.  A directory that also claims the same name as a PPO .onnx candidate is
+  // reported invalid (duplicate identity), never silently preferred.
   std::error_code dir_ec;
   fs::directory_iterator dir_iterator(store, dir_ec);
   if (!dir_ec) {
@@ -405,10 +330,7 @@ bool ListPolicyCatalog(const std::string &store_directory, std::vector<PolicyCat
       if (family.empty()) continue;
       PolicyCatalogEntry item;
       item.name = entry.path().filename().string();
-      item.family = IsJointPoseBundleFamily(family) ? PolicyFamily::JOINT_POSE_TRACKING
-                                                    : (IsFlowBundleFamily(family)
-                                                           ? PolicyFamily::FLOW_TRACKING
-                                                           : PolicyFamily::DIFFUSION_TRACKING);
+      item.family = PolicyFamily::JOINT_POSE_TRACKING;
       item.descriptor_path = item.model_path = (entry.path() / "descriptor.json").string();
       std::error_code probe_ec;
       const bool collides = fs::exists(store / (item.name + ".onnx"), probe_ec) ||
@@ -435,140 +357,29 @@ bool ResolveNamedPolicy(const HardwareConfig &config, const std::string &name, c
   std::string store_string;
   if (!ResolvePolicyStoreDirectory(config, policy_dir_override, &store_string, error)) return false;
   const fs::path store(store_string);
-  // Directory bundles are selected as a directory: <store>/<name>/descriptor.json plus the asset
-  // closure it declares.  The two D5 families need one explicit measured-state declaration: a
-  // sim.diffusion snapshot for a simulation launch, or hardware.root_state plus its
-  // hardware.diffusion lane settings for a hardware launch.  There is no implicit default, so a
-  // configuration that declares neither cannot load one.  The joint-pose family declares nothing
-  // about the state source by decision of record, so it skips that gate entirely.
+  // A joint-pose bundle is selected as a directory: <store>/<name>/descriptor.json plus the
+  // asset closure it declares.  It declares nothing about a measured-state source by decision of
+  // record, so there is no state-source or launch-mode gate here.
   const std::string bundle_family = BundleDirectoryFamily(store / name);
   if (!bundle_family.empty()) {
-    const bool joint_pose_bundle = IsJointPoseBundleFamily(bundle_family);
-    const std::string bundle_label = joint_pose_bundle ? "joint-pose bundle" : "diffusion bundle";
     std::error_code collide_ec;
     if (fs::exists(store / (name + ".onnx"), collide_ec) || fs::exists(store / (name + ".yaml"), collide_ec)) {
-      *error = "duplicate policy identity: a .onnx or .yaml candidate claims the same name as " +
-               bundle_label + " '" + name + "'";
+      *error = "duplicate policy identity: a .onnx or .yaml candidate claims the same name as "
+               "joint-pose bundle '" + name + "'";
       return false;
-    }
-    const DiffusionStateSource state_source = ClassifyDiffusionStateSource(
-        config.sim.configured && config.sim.diffusion.configured &&
-            !config.sim.diffusion.snapshot_path.empty(),
-        config.root_state.configured);
-    if (!joint_pose_bundle) {
-      const std::string declaration_refusal =
-          DiffusionStateDeclarationRefusal(state_source, config.diffusion.configured);
-      if (!declaration_refusal.empty()) {
-        *error = bundle_family + " policy '" + name + "': " + declaration_refusal;
-        return false;
-      }
     }
     fs::path descriptor;
     if (!CanonicalContainedRegular(store, store / name / "descriptor.json",
-                                   joint_pose_bundle ? "selected joint-pose descriptor"
-                                                     : "selected diffusion descriptor",
-                                   &descriptor, error)) return false;
+                                   "selected joint-pose descriptor", &descriptor, error)) return false;
     spec->name = name;
     spec->model_path = descriptor.string();
     spec->store_directory = store_string;
     spec->bundle_directory = (store / name).string();
     spec->descriptor_path = descriptor.string();
     spec->mode = ResolvedPolicyMode::NAMED;
-    if (joint_pose_bundle) {
-      spec->family = PolicyFamily::JOINT_POSE_TRACKING;
-      spec->effective_gain_multiplier = 1.0;
-      spec->gain_source = "joint pose bundle contract";
-      return true;
-    }
-    spec->family = IsFlowBundleFamily(bundle_family) ? PolicyFamily::FLOW_TRACKING
-                                                     : PolicyFamily::DIFFUSION_TRACKING;
-    spec->simulation_only = true;
+    spec->family = PolicyFamily::JOINT_POSE_TRACKING;
     spec->effective_gain_multiplier = 1.0;
-    spec->gain_source = "diffusion bundle contract";
-    if (spec->family == PolicyFamily::FLOW_TRACKING) {
-      // Early and explicit: the declared engagement options are refused here, before the closure
-      // is read and before the lane exists, so a flow bundle never reaches a request.  The
-      // declaration that authorises this launch selects the block that describes the engagement.
-      const bool simulation_source = state_source == DiffusionStateSource::SIMULATION;
-      FlowEngagementOptions options;
-      options.reference_pairs_start = simulation_source
-          ? (!config.sim.diffusion.zero_fill_history && !config.sim.diffusion.history_injection)
-          : (!config.diffusion.zero_fill_history && !config.diffusion.history_injection);
-      options.history_injection = simulation_source ? config.sim.diffusion.history_injection
-                                                    : config.diffusion.history_injection;
-      options.current_state_from_reference =
-          simulation_source ? config.sim.diffusion.current_state_from_reference
-                            : config.diffusion.current_state_from_reference;
-      const std::string refusal = FlowEngagementRefusal(/*flow_sampler=*/true, options);
-      if (!refusal.empty()) {
-        *error = bundle_family + " policy '" + name + "': " + refusal;
-        return false;
-      }
-    }
-    return true;
-  }
-  // VAE policies are bundles named by a v2 (single teacher) or v3 (teacher cohort) descriptor,
-  // not runnable component ONNX files.
-  const fs::path descriptor_candidate = store / (name + ".yaml");
-  std::error_code descriptor_ec;
-  if (fs::exists(descriptor_candidate, descriptor_ec) && !descriptor_ec && IsVaeDescriptor(descriptor_candidate)) {
-    if (fs::exists(store / (name + ".onnx"), descriptor_ec) && !descriptor_ec) {
-      *error = "duplicate policy identity: VAE descriptor and PPO ONNX both claim '" + name + "'"; return false;
-    }
-    fs::path descriptor;
-    if (!CanonicalContainedRegular(store, descriptor_candidate, "selected VAE descriptor", &descriptor, error)) return false;
-    YAML::Node root;
-    try { root = YAML::LoadFile(descriptor.string()); }
-    catch (const YAML::Exception &e) { *error = "cannot parse selected VAE descriptor: " + std::string(e.what()); return false; }
-    int descriptor_version = 0; std::string descriptor_format, descriptor_family;
-    try { descriptor_version = root["version"].as<int>(0); descriptor_format = root["format"].as<std::string>(""); descriptor_family = root["family"].as<std::string>(""); }
-    catch (const YAML::Exception &e) { *error = "malformed VAE descriptor: " + std::string(e.what()); return false; }
-    if (!root.IsMap() || (descriptor_version != 2 && descriptor_version != 3) || descriptor_format != "mjlab-vae-tracking" || descriptor_family != "vae_tracking") {
-      *error = "selected descriptor is not a VAE tracking descriptor v2 or v3"; return false;
-    }
-    const YAML::Node files = root["files"];
-    if (!files || !files.IsMap()) { *error = "VAE descriptor.files must be a mapping"; return false; }
-    spec->name = name; spec->model_path = descriptor.string(); spec->store_directory = store_string;
-    spec->descriptor_path = descriptor.string(); spec->family = PolicyFamily::VAE_TRACKING; spec->mode = ResolvedPolicyMode::NAMED;
-    spec->effective_gain_multiplier = 1.0; spec->gain_source = "VAE bundle contract";
-    auto resolve_file = [&](const YAML::Node &entry, const char *key, const std::string &where, std::string *out) {
-      (void)key;  // the caller names the field in `where`; this parameter is kept for its call sites
-      if (!entry || !entry.IsMap() || !entry["path"].IsScalar() || !entry["sha256"].IsScalar()) { *error = where + " must contain path and sha256"; return false; }
-      const fs::path rel(entry["path"].as<std::string>()); if (rel.is_absolute()) { *error = where + " path must be relative"; return false; }
-      fs::path canonical; if (!CanonicalContainedRegular(store, store / rel, where, &canonical, error)) return false; *out = canonical.string(); return true;
-    };
-    if (descriptor_version == 2) {
-      if (!ParseMap(files, {"contract.json", "decoder.onnx", "encoder.onnx", "motion.json", "parity.json"}, "VAE descriptor.files", error)) return false;
-      auto one = [&](const char *key, std::string *out) { return resolve_file(files[key], key, std::string("VAE descriptor.files.") + key, out); };
-      if (!one("contract.json", &spec->contract_path) || !one("decoder.onnx", &spec->decoder_path) || !one("encoder.onnx", &spec->encoder_path) || !one("motion.json", &spec->motion_path) || !one("parity.json", &spec->parity_path)) return false;
-      return true;
-    }
-    // Version 3: one shared student (encoder/decoder at the top level) plus an ordered member
-    // list; each member is a full v2 contract/motion/parity triple for one teacher.
-    if (!ParseMap(files, {"decoder.onnx", "encoder.onnx"}, "VAE descriptor.files", error)) return false;
-    auto shared = [&](const char *key, std::string *out) { return resolve_file(files[key], key, std::string("VAE descriptor.files.") + key, out); };
-    if (!shared("decoder.onnx", &spec->decoder_path) || !shared("encoder.onnx", &spec->encoder_path)) return false;
-    const YAML::Node members = root["members"];
-    if (!members || !members.IsSequence() || members.size() == 0) { *error = "VAE descriptor v3 requires a non-empty members list"; return false; }
-    if (members.size() > 256) { *error = "VAE descriptor v3 admits at most 256 members"; return false; }
-    std::set<std::string> seen_teacher_ids;
-    for (size_t index = 0; index < members.size(); ++index) {
-      const YAML::Node member = members[index];
-      const std::string where = "VAE descriptor.members[" + std::to_string(index) + "]";
-      if (!ParseMap(member, {"contract_id", "files", "teacher_id"}, where, error)) return false;
-      ResolvedPolicySpec::VaeMember entry;
-      if (!ScalarString(member["teacher_id"], where + ".teacher_id", &entry.teacher_id, error)) return false;
-      if (!seen_teacher_ids.insert(entry.teacher_id).second) { *error = where + ".teacher_id is duplicated in the members list"; return false; }
-      std::string declared_contract_id;
-      if (!ScalarString(member["contract_id"], where + ".contract_id", &declared_contract_id, error)) return false;
-      const YAML::Node member_files = member["files"];
-      if (!member_files || !member_files.IsMap()) { *error = where + ".files must be a mapping"; return false; }
-      if (!ParseMap(member_files, {"contract.json", "motion.json", "parity.json"}, where + ".files", error)) return false;
-      auto member_file = [&](const char *key, std::string *out) { return resolve_file(member_files[key], key, where + ".files." + key, out); };
-      if (!member_file("contract.json", &entry.contract_path) || !member_file("motion.json", &entry.motion_path) || !member_file("parity.json", &entry.parity_path)) return false;
-      if (index == 0) { spec->contract_path = entry.contract_path; spec->motion_path = entry.motion_path; spec->parity_path = entry.parity_path; }
-      spec->vae_members.push_back(std::move(entry));
-    }
+    spec->gain_source = "joint pose bundle contract";
     return true;
   }
   fs::path model;

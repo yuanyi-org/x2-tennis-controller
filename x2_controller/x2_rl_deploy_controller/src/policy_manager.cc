@@ -538,9 +538,8 @@ void PolicyManager::NotifyOwnershipChanged(const RunnerSlot* predecessor,
   event.tick = tick;
   event.generation = successor.registration.generation;
   event.reference_family = successor.cadence.reference_family;
-  // The VAE/D5 branch of SimHarnessReleaseDue waits for a genuinely accepted unique step.  A
-  // source runner candidate is unique when it commits; for all other lanes the predicate must
-  // receive false so release remains due on the first evaluation without an accepted-step guard.
+  // A source runner candidate is unique when it commits; for all other lanes the event reports
+  // false, so release remains due on the first evaluation without an accepted-step guard.
   event.unique_step_accepted = event.reference_family;
   try {
     config_.ownership_change_listener(event);

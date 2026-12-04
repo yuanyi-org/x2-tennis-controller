@@ -29,10 +29,9 @@ struct EvidenceSample
   // The run manifest labels this scope with kEvidenceInferenceMsScope.
   double          inference_ms{0.0};
   long long       inference_seq{-1};
-  // Control tick of the cycle that produced this sample: the policy manager tick, which is the
-  // same counter the D5 lanes stamp into their trace's `control_tick`.  It exists so an offline
-  // reader can join a sample row to a trace record exactly -- the CSV is a ring that drops the
-  // oldest rows, so a row index is not a tick, and the trace records no clock.
+  // Control tick of the cycle that produced this sample: the policy manager tick.  It exists so
+  // an offline reader can join a sample row to a manager tick exactly -- the CSV is a ring that
+  // drops the oldest rows, so a row index is not a tick.
   long long       control_tick{-1};
   std::string     active_policy_identity{PolicyFamilyLabel(PolicyFamilyId::STANDING)};
   long long       engagement_generation{0};
@@ -54,7 +53,7 @@ struct EvidenceSample
   std::vector<double> published_damping;
   // Vector supplied by the manager before any handover entry refresh. It can differ from the
   // final seeded input or a prepared first-action input. CSV rows zero-pad it to a fixed width.
-  // This is runner_input, not the VAE/D5 decoder's 99-value conditioning.
+  // This is runner_input, not a decoder's conditioning vector.
   std::vector<float>  observation;
   std::vector<float>  raw_action;
   double          quat_w{1.0}, quat_x{0.0}, quat_y{0.0}, quat_z{0.0};
@@ -75,7 +74,7 @@ struct EvidenceSample
 
 /// CSV `active_policy_identity` for one manager owner. The synchronous policy manager is the
 /// single ownership authority; the retired control-loop snapshot used to name the policy here,
-/// so after that snapshot stopped updating every record read "standing" even while a VAE or D5
+/// so after that snapshot stopped updating every record read "standing" even while a named
 /// bundle owned the command. A named bundle reports its own contract identity (the analyzer maps
 /// the observation layout by that identity); the single-model lanes report their family label; the
 /// JOINT_DEFAULT hold runs no inference and reports its own owner name, so its records are never

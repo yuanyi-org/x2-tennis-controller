@@ -71,35 +71,6 @@ vendor_tracking_policy:
     start_frame: 1
     frames_per_tick: 1
 
-# Motion-policy -> standing handover ('a'+6). Deliberately NOT inside the `sim:` block: the
-# identical block is read by simulator and robot configs, so the handover has one code path and
-# no environment-specific branch. The endpoint is the selected bundle's KNOWN clip length, so
-# nothing is probed and the same values hold in both environments.
-#
-# 'a'+'6' arms the handover for one engagement; `enabled: true` arms every VAE engagement
-# automatically. The standing policy above runs in shadow during the engagement and takes over
-# at `last_frame - round(early_s * fps)`; `blend_s` blends physical targets and gains from the
-# measured pose. The legacy PPO lane's own `sim.recovery` block is unaffected.
-recovery:
-  enabled: false        # 'a'+'6' still arms it per engagement
-  early_s: 0.16         # 8 frames at 50 Hz, matching the PPO rehearsal's early window
-  blend_s: 0.10         # short physical target/gain blend into standing (0 = direct switch)
-
-# Root-velocity guidance ('a'+'9').  The block is optional: without it a+9 is refused.
-# The mode is reference-free, so it needs no a+8 reference list and no reference clip.  It is
-# admitted only when a D5 bundle is selected with --tracking-policy; this file's standing-only
-# launch selects none, so the block is inert there.  `strength` is a reconstruction-guidance
-# step size, NOT an mjlab D4a (input-VJP) strength: a D4a value does not transfer.  Strength 0
-# keeps both samplers bit-identical to the unguided path.
-diffusion:
-  velocity_guidance:
-    enabled: true          # admit a+9
-    speed_mps: 0.5         # magnitude used by every direction key (w/s/a/d)
-    strength: 0.0          # 0 keeps both samplers bit-identical to today
-    gradient_clip_norm: 1.0
-    first_row: 9           # never below kCurrentRow + 1
-    last_row: 40
-
 command:
   publish_hz: 500
   inference_hz: 50

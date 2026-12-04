@@ -1,6 +1,6 @@
 // Bounded x0 Euler sampling and the ONNX Runtime denoiser wrapper for the joint-pose family.
 //
-// Two helpers below are copies of file-local code in `diffusion_numerics.cc`, which is frozen for
+// Two helpers below are copies of frozen file-local code from the former plan numerics unit, kept
 // this lane: `JointPoseSessionOptions` (one intra/inter-op thread, extended graph optimisation,
 // controller-selected provider) and the four session-contract readers.  The copies stay local on
 // purpose; extracting them would edit a frozen unit.
@@ -31,7 +31,7 @@ bool Fail(std::string *error, const std::string &text)
 }
 
 // A denoiser session with one intra-op and one inter-op thread, extended graph optimisation and
-// the controller-selected execution provider.  Copied from `diffusion_numerics.cc`, whose helper
+// the controller-selected execution provider.  The helper
 // is file-local and frozen.
 Ort::SessionOptions JointPoseSessionOptions(const OrtExecutionProviderConfig &provider)
 {

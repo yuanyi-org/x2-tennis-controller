@@ -17,7 +17,7 @@
 namespace
 {
 /// The plan key, pressed after the 'a' arm modifier.  The key belongs to the plan interface; the
-/// host whose family matches the selected bundle answers it, so the D5 plan family and this family
+/// host whose family matches the selected bundle answers it, so a plan family and this family
 /// never both consume one byte.
 constexpr char kUnguidedPlanArmKey = '7';
 
@@ -91,7 +91,7 @@ class JointPoseFamilyHost final : public PolicyFamilyHost
   {
     PolicyFamilyKeyVerdict verdict;
     if (!facts.arm_satisfied) return verdict;
-    // One arm key, one owner: a host answers only for the selected bundle's family.  A D5 bundle
+    // One arm key, one owner: a host answers only for the selected bundle's family.  A plan bundle
     // therefore keeps its own a+7 path.
     if (facts.selected_bundle_family == nullptr ||
         *facts.selected_bundle_family != PolicyFamilyId::JOINT_POSE_TRACKING) {

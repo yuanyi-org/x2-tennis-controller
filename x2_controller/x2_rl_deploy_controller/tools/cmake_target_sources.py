@@ -32,19 +32,22 @@ SOURCE_RE = re.compile(r"(?:src|tests)/[A-Za-z0-9_./-]+\.(?:cc|cpp|cxx|c)\Z")
 
 # Targets a host-side tool reads.  Keep this list in step with the consumers:
 #   build_controller.sh                              -> x2_hardware_logic_tests,
+#                                                      x2_policy_family_host_tests,
 #                                                      x2_joint_history_tests,
-#                                                      x2_twist_command_source_tests
-#   tests/run_vae_loader_gate.sh                     -> x2_vae_loader_gate, x2_vae_core_tests
-#   tests/run_vae_runtime_gate.sh                    -> x2_vae_runtime_tests, x2_vae_core_tests,
-#                                                      x2_inference_trace_tests
+#                                                      x2_ball_sample_store_tests,
+#                                                      x2_mocap_ball_adapter_tests,
+#                                                      x2_tennis_frame_tests,
+#                                                      x2_twist_command_source_tests,
+#                                                      x2_command_path_tests
 CONSUMED_TARGETS = (
     "x2_hardware_logic_tests",
+    "x2_policy_family_host_tests",
     "x2_joint_history_tests",
+    "x2_ball_sample_store_tests",
+    "x2_mocap_ball_adapter_tests",
+    "x2_tennis_frame_tests",
     "x2_twist_command_source_tests",
-    "x2_vae_loader_gate",
-    "x2_vae_core_tests",
-    "x2_vae_runtime_tests",
-    "x2_inference_trace_tests",
+    "x2_command_path_tests",
 )
 
 

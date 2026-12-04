@@ -1,11 +1,10 @@
 #pragma once
 
-// Forward kinematics for the 20 tracked X2 bodies of the frozen D5 world state.
+// Forward kinematics for the 20 tracked X2 bodies of the frozen world-state contract.
 //
-// The trained diffusion policy consumes the origins and world linear velocities of 20
-// bodies (`diffusion_types.h`, `kBodyCount`).  On hardware those bodies are not
-// measured.  They are reconstructed here from the measured hinge positions and
-// velocities plus the root state the runtime supplies.
+// The plan lanes' world-state contract named the origins and world linear velocities of 20
+// bodies.  On hardware those bodies are not measured.  They are reconstructed here from the
+// measured hinge positions and velocities plus the root state the runtime supplies.
 //
 // This module is pure: ROS-free, ORT-free and MuJoCo-free.  The link geometry is the
 // generated table `x2_body_table_generated.h`, rendered from `x2_body_table.json` by
@@ -26,7 +25,7 @@
 namespace x2::kinematics
 {
 
-/// Number of tracked bodies in the D5 world state, in frozen contract order.
+/// Number of tracked bodies in the world-state contract, in frozen order.
 inline constexpr int kTrackedBodyCount = 20;
 
 /// Number of measured hinge joints in the X2 model.

@@ -105,11 +105,6 @@ tracking_policy:
     start_frame: 0
     frames_per_tick: 1
 
-recovery:
-  enabled: false        # 'a'+6 still arms it per engagement
-  early_s: 0.16
-  blend_s: 0.10
-
 # The tennis ball estimate: the controller side of the perception seam.  Declaring the block is
 # what creates the subscription; the tennis family's engagement gate is the only consumer of the
 # estimate's readiness, and the observation term `ball_pos` is filled only for an export that
@@ -202,8 +197,6 @@ hardware:
         # shipped default is .234's mat at 10.08 mm; this gate compares the predicted world floor
         # offset, so it must carry this robot's own datum and this session's floor.
         expected_floor_offset_m: 0.0074
-
-
 
 # Locked joints: the policy reads these angles and each joint is commanded in damping only.
 joint_lock:

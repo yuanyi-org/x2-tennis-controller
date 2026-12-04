@@ -51,12 +51,7 @@ using x2_rl_deploy_controller::kReceiveTopicCount;
 
 // The file-local helpers of the partial-class split live in one detail header; this
 // translation unit names the ones it uses.
-using x2::detail::DefaultPlannerWorkerExecutable;
-using x2::detail::DefaultPlannerChannelPath;
-using x2::detail::JointDefaultPoseMatches;
 using x2::detail::RuntimeObservationAdapter;
-using x2::detail::VaeOrtPolicyEngine;
-using x2::detail::DecodeSensorSnapshot;
 
 bool HardwareRuntime::LoadPolicy()
 {
@@ -164,91 +159,6 @@ bool HardwareRuntime::AdoptTrackingPolicy(LoadedPolicy *loaded, std::string *err
   return true;
 }
 
-bool HardwareRuntime::LoadVaePolicy()
-{
-  LoadedPolicy loaded;
-  std::string error;
-  if (!LoadResolvedPolicy(selected_policy_spec_, cfg_, ort_env_, &loaded, &error)) {
-    RCLCPP_ERROR(this->get_logger(), "VAE policy loader failed: %s", error.c_str());
-    return false;
-  }
-  if (!AdoptVaePolicy(&loaded, &error)) {
-    RCLCPP_ERROR(this->get_logger(), "VAE adapter setup failed: %s", error.c_str());
-    return false;
-  }
-  RCLCPP_INFO(this->get_logger(), "VAE tracking policy loaded from checked bytes: %s (%d frames, encoder+decoder)",
-              vae_policy_name_.c_str(), vae_active_motion_.frame_count());
-  return true;
-}
-
-bool HardwareRuntime::AdoptVaePolicy(LoadedPolicy *loaded, std::string *error)
-{
-  if (loaded == nullptr || !loaded->vae_encoder_session || !loaded->vae_decoder_session) {
-    if (error) *error = "prepared VAE payload has no encoder or decoder session";
-    return false;
-  }
-  if (!loaded->vae.contract.valid) {
-    if (error) *error = "prepared VAE payload has no validated deployment contract";
-    return false;
-  }
-  vae_encoder_session_ = std::move(loaded->vae_encoder_session);
-  vae_decoder_session_ = std::move(loaded->vae_decoder_session);
-  vae_bundle_ = std::move(loaded->vae);
-  vae_policy_name_ = loaded->spec.name;
-  vae_policy_contract_json_ = LoadedPolicyJson(*loaded);
-  // The bundle's identity is its descriptor: the four other members are hash-bound to it.
-  vae_policy_model_sha256_ = vae_bundle_.descriptor_sha256;
-  selected_policy_contract_json_ = vae_policy_contract_json_;
-  selected_policy_model_sha256_ = vae_policy_model_sha256_;
-  optional_policy_contract_jsons_.push_back(vae_policy_contract_json_);
-  // The bundle carries its own joint order, nominal pose, action scales and PD gains; the
-  // VAE lane never borrows the standing policy's. (No observation metadata exists here: the
-  // lane builds its two graph inputs through VaeTrackingAdapter, not the velocity adapter.)
-  const VaeDeploymentContract &contract = vae_bundle_.contract;
-  vae_metadata_ = PolicyMetadata{};
-  vae_metadata_.joint_names = contract.joint_names;
-  vae_metadata_.default_joint_pos.assign(contract.default_joint_position.begin(), contract.default_joint_position.end());
-  vae_metadata_.action_scale.assign(contract.action_scales.begin(), contract.action_scales.end());
-  vae_metadata_.joint_stiffness.assign(contract.kp.begin(), contract.kp.end());
-  vae_metadata_.joint_damping.assign(contract.kd.begin(), contract.kd.end());
-  if (vae_metadata_.joint_names.size() != vae_metadata_.default_joint_pos.size() ||
-      vae_metadata_.joint_names.size() != vae_metadata_.action_scale.size() ||
-      vae_metadata_.joint_names.size() != vae_metadata_.joint_stiffness.size() ||
-      vae_metadata_.joint_names.size() != vae_metadata_.joint_damping.size()) {
-    if (error) *error = "VAE contract joint/pose/scale/gain widths disagree";
-    return false;
-  }
-  // Multi-member bundles: the adapter drives the runtime's own active-motion copy, so the
-  // bundle's member tables stay pristine for later selections. Member 0 is the initial alias;
-  // command engagements bind the operator's committed index.
-  const VaeMemberPayload *first = vae_bundle_.SelectedMember(0);
-  if (first == nullptr) { if (error) *error = "VAE bundle has no members"; return false; }
-  vae_active_motion_ = first->motion;
-  if (!vae_adapter_.Init(contract, &vae_active_motion_, error)) return false;
-  return true;
-}
-
-bool HardwareRuntime::ValidateVaeJointDefaultCompatibility(std::string *error) const
-{
-  if (!vae_bundle_.contract.valid) {
-    if (error) *error = "VAE contract is not validated";
-    return false;
-  }
-  return JointDefaultPoseMatches(metadata_, params_, vae_bundle_.contract, "VAE", error);
-}
-
-bool HardwareRuntime::AdoptFlowPolicy(LoadedPolicy *loaded, std::string *error)
-{
-  // The flow bundle is the same D5 closure and lane as the diffusion bundle; only the payload
-  // member and the manager runner identity differ.  Name the flow slot here, then run the one
-  // shared plan-lane adoption, which reads the family-selected payload.
-  if (loaded == nullptr || !loaded->flow.closure_verified) {
-    if (error) *error = "prepared flow D5 payload has no verified closure";
-    return false;
-  }
-  return AdoptDiffusionPolicy(loaded, error);
-}
-
 bool HardwareRuntime::AdoptJointPosePolicy(LoadedPolicy *loaded, std::string *error)
 {
   const auto fail = [error](const std::string &text) {
@@ -290,217 +200,6 @@ bool HardwareRuntime::AdoptJointPosePolicy(LoadedPolicy *loaded, std::string *er
   optional_policy_contract_jsons_.push_back(joint_pose_policy_contract_json_);
   joint_pose_configured_ = true;
   if (error != nullptr) error->clear();
-  return true;
-}
-
-namespace
-{
-/// Copy the operator's root-velocity tuning into the lane.  Both measured-state branches call it:
-/// the lane forwards these five values to the owner runtime, which is their only reader, so a file
-/// that names a speed, a strength, a row range or a gradient clip reaches the samplers instead of
-/// leaving them on the runtime defaults.
-void ApplyVelocityGuidanceLaneConfig(const HardwareConfig &cfg, DiffusionLaneConfig *lane_config)
-{
-  lane_config->velocity_guidance_speed_mps = cfg.velocity_guidance.speed_mps;
-  lane_config->velocity_guidance_strength = cfg.velocity_guidance.strength;
-  lane_config->velocity_guidance_gradient_clip_norm = cfg.velocity_guidance.gradient_clip_norm;
-  lane_config->velocity_guidance_first_row = cfg.velocity_guidance.first_row;
-  lane_config->velocity_guidance_last_row = cfg.velocity_guidance.last_row;
-}
-}  // namespace
-
-bool HardwareRuntime::AdoptDiffusionPolicy(LoadedPolicy *loaded, std::string *error)
-{
-  const auto fail = [error](const std::string &text) {
-    if (error) *error = text;
-    return false;
-  };
-  if (loaded == nullptr) {
-    return fail("prepared D5 policy is null");
-  }
-  // The two D5 families own separate payload members.  The lane and its configuration are
-  // shared; the selected bundle family is the only thing that chooses the member.
-  const bool flow_family = loaded->spec.family == PolicyFamily::FLOW_TRACKING;
-  const x2::d5::DiffusionBundlePayload &bundle = flow_family ? loaded->flow : loaded->diffusion;
-  if (!bundle.closure_verified) {
-    return fail("prepared D5 payload has no verified closure");
-  }
-  // Exactly one measured-state declaration decides which provider this lane reads.  A simulation
-  // snapshot can never authorise hardware operation and a hardware declaration can never read the
-  // simulator packet, so a configuration that declares both is refused instead of resolved.
-  const bool hardware_source = cfg_.root_state.configured;
-  const bool simulation_source = cfg_.sim.configured && cfg_.sim.diffusion.configured &&
-                                 !cfg_.sim.diffusion.snapshot_path.empty();
-  if (hardware_source && cfg_.sim.configured && cfg_.sim.diffusion.configured) {
-    return fail("the D5 lane cannot declare both a sim.diffusion snapshot and a "
-                "hardware.root_state measured-state source");
-  }
-  if (!hardware_source && !simulation_source) {
-    return fail("diffusion_tracking requires an explicit measured-state declaration: "
-                "hardware.root_state for a hardware launch, or a sim.diffusion snapshot "
-                "for a simulation launch");
-  }
-  if (hardware_source) {
-    // The lane and worker settings of a hardware launch are declared under hardware.diffusion;
-    // the measurement itself comes from hardware.root_state and from the HAL sensors.
-    if (!cfg_.diffusion.configured) {
-      return fail("the hardware D5 lane requires an explicit hardware.diffusion "
-                  "lane-configuration block");
-    }
-    if (!cfg_.diffusion.zero_fill_history && !cfg_.diffusion.history_injection) {
-      return fail("the hardware D5 lane requires hardware.diffusion.history_init: zero_fill or "
-                  "encode_reference, so the standing policy keeps command ownership until the first "
-                  "planned action");
-    }
-  } else if (cfg_.sim.diffusion.expected_bodies.size() != static_cast<size_t>(x2::d5::kBodyCount)) {
-    return fail("sim.diffusion.expected_bodies must list the frozen 20 body names in contract order");
-  }
-  const x2::d5::DiffusionBundleContract &contract = bundle.contract;
-  const VaeDeploymentContract &reference = bundle.bootstrap_vae.contract;
-
-  // The D5 action contract carries its own joint order, nominal pose, action scales and PD
-  // gains; the lane never borrows the standing policy's, exactly like the VAE lane.
-  diffusion_metadata_ = PolicyMetadata{};
-  diffusion_metadata_.joint_names = reference.joint_names;
-  diffusion_metadata_.default_joint_pos.assign(reference.default_joint_position.begin(),
-                                                reference.default_joint_position.end());
-  diffusion_metadata_.action_scale.assign(reference.action_scales.begin(), reference.action_scales.end());
-  diffusion_metadata_.joint_stiffness.assign(reference.kp.begin(), reference.kp.end());
-  diffusion_metadata_.joint_damping.assign(reference.kd.begin(), reference.kd.end());
-  if (diffusion_metadata_.joint_names.size() != diffusion_metadata_.default_joint_pos.size() ||
-      diffusion_metadata_.joint_names.size() != diffusion_metadata_.action_scale.size() ||
-      diffusion_metadata_.joint_names.size() != diffusion_metadata_.joint_stiffness.size() ||
-      diffusion_metadata_.joint_names.size() != diffusion_metadata_.joint_damping.size()) {
-    return fail("D5 action contract joint/pose/scale/gain widths disagree");
-  }
-
-  DiffusionLaneConfig lane_config;
-  if (hardware_source) {
-    lane_config.hardware_state_source = true;
-    // The runtime owns the measured-state read: it holds the estimator subscription and the HAL
-    // sensor snapshot the assembly needs.  The lane only consumes the complete world state.
-    lane_config.hardware_state_reader = [this](x2::d5::SimWorldSnapshot* snapshot,
-                                               std::string* reader_error) {
-      return ReadHardwareStateSnapshot(snapshot, reader_error);
-    };
-    lane_config.planner_worker_executable = cfg_.diffusion.worker_executable.empty()
-                                                ? DefaultPlannerWorkerExecutable()
-                                                : cfg_.diffusion.worker_executable;
-    lane_config.request_channel_path = cfg_.diffusion.request_channel.empty()
-                                           ? DefaultPlannerChannelPath()
-                                           : cfg_.diffusion.request_channel;
-    lane_config.segment_id = cfg_.diffusion.segment_id;
-    lane_config.zero_fill_history = cfg_.diffusion.zero_fill_history;
-    lane_config.history_injection = cfg_.diffusion.history_injection;
-    lane_config.history_start_frame = cfg_.diffusion.history_start_frame;
-    lane_config.injection_state_from_reference = cfg_.diffusion.history_state_from_reference;
-    lane_config.current_state_from_reference = cfg_.diffusion.current_state_from_reference;
-    lane_config.noise_fill_absent = cfg_.diffusion.noise_fill_absent;
-    lane_config.noise_fill_history = cfg_.diffusion.noise_fill_history;
-    lane_config.plan_chaining = cfg_.diffusion.plan_chaining;
-    lane_config.clamp_ratio = cfg_.diffusion.clamp_ratio;
-    lane_config.plan_frame_frozen = cfg_.diffusion.plan_frame_frozen;
-    lane_config.plan_frame_origin_specified = cfg_.diffusion.plan_frame_origin_specified;
-    lane_config.cycle_trace_records = cfg_.diffusion.cycle_trace_records;
-    lane_config.phase_selection = cfg_.diffusion.phase_selection;
-    // The lead and the search-back are the pose walk's two knobs.  They were parsed and then dropped
-    // here, so the lane ran its 1/1 defaults and the file's 10/10 had no effect.
-    lane_config.phase_lead_rows = cfg_.diffusion.phase_lead_rows;
-    lane_config.phase_search_back_rows = cfg_.diffusion.phase_search_back_rows;
-    lane_config.denoise_delay_ms = cfg_.diffusion.denoise_delay_ms;
-    lane_config.pose_error_body_weight = cfg_.diffusion.pose_error_body_weight;
-    lane_config.pose_error_root_weight = cfg_.diffusion.pose_error_root_weight;
-    lane_config.pose_error_orientation_weight = cfg_.diffusion.pose_error_orientation_weight;
-    lane_config.phase_lock_break_ticks = cfg_.diffusion.phase_lock_break_ticks;
-    lane_config.decode_extra_lead_rows = cfg_.diffusion.decode_extra_lead_rows;
-    lane_config.denoiser_execution_provider = cfg_.diffusion.execution_provider;
-    lane_config.planner_ready_timeout_ms = cfg_.diffusion.planner_ready_timeout_ms;
-    ApplyVelocityGuidanceLaneConfig(cfg_, &lane_config);
-  } else {
-    lane_config.snapshot.snapshot_path = cfg_.sim.diffusion.snapshot_path;
-    lane_config.snapshot.require_expected_body_names = true;
-    for (size_t i = 0; i < static_cast<size_t>(x2::d5::kBodyCount); ++i) {
-      lane_config.snapshot.expected_body_names[i] = cfg_.sim.diffusion.expected_bodies[i];
-    }
-    lane_config.snapshot.max_age_us = static_cast<x2::d5::MonotonicTimeUs>(
-        contract.max_source_age_seconds * 1e6);
-    lane_config.snapshot.max_future_skew_us = static_cast<x2::d5::MonotonicTimeUs>(
-        contract.max_future_skew_seconds * 1e6);
-    lane_config.snapshot.require_expected_model_identity = cfg_.sim.diffusion.require_model_identity;
-    lane_config.snapshot.expected_model_identity = cfg_.sim.diffusion.expected_model_identity;
-    lane_config.snapshot.require_expected_trial_generation = cfg_.sim.diffusion.require_trial_generation;
-    lane_config.snapshot.expected_trial_generation = cfg_.sim.diffusion.expected_trial_generation;
-    lane_config.planner_worker_executable = cfg_.sim.diffusion.worker_executable.empty()
-                                                ? DefaultPlannerWorkerExecutable()
-                                                : cfg_.sim.diffusion.worker_executable;
-    lane_config.request_channel_path = cfg_.sim.diffusion.request_channel.empty()
-                                           ? DefaultPlannerChannelPath()
-                                           : cfg_.sim.diffusion.request_channel;
-    lane_config.segment_id = cfg_.sim.diffusion.segment_id;
-    lane_config.zero_fill_history = cfg_.sim.diffusion.zero_fill_history;
-    lane_config.history_injection = cfg_.sim.diffusion.history_injection;
-    lane_config.history_start_frame = cfg_.sim.diffusion.history_start_frame;
-    lane_config.injection_state_from_reference = cfg_.sim.diffusion.history_state_from_reference;
-    lane_config.current_state_from_reference = cfg_.sim.diffusion.current_state_from_reference;
-    lane_config.noise_fill_absent = cfg_.sim.diffusion.noise_fill_absent;
-    lane_config.noise_fill_history = cfg_.sim.diffusion.noise_fill_history;
-    lane_config.plan_chaining = cfg_.sim.diffusion.plan_chaining;
-    lane_config.clamp_ratio = cfg_.sim.diffusion.clamp_ratio;
-    lane_config.plan_frame_frozen = cfg_.sim.diffusion.plan_frame_frozen;
-    lane_config.plan_frame_origin_specified = cfg_.sim.diffusion.plan_frame_origin_specified;
-    lane_config.cycle_trace_records = cfg_.sim.diffusion.cycle_trace_records;
-    lane_config.phase_selection = cfg_.sim.diffusion.phase_selection;
-    // See the hardware branch: without these two the walk ignores the configured lead.
-    lane_config.phase_lead_rows = cfg_.sim.diffusion.phase_lead_rows;
-    lane_config.phase_search_back_rows = cfg_.sim.diffusion.phase_search_back_rows;
-    lane_config.denoise_delay_ms = cfg_.sim.diffusion.denoise_delay_ms;
-    lane_config.pose_error_body_weight = cfg_.sim.diffusion.pose_error_body_weight;
-    lane_config.pose_error_root_weight = cfg_.sim.diffusion.pose_error_root_weight;
-    lane_config.pose_error_orientation_weight = cfg_.sim.diffusion.pose_error_orientation_weight;
-    lane_config.phase_lock_break_ticks = cfg_.sim.diffusion.phase_lock_break_ticks;
-    lane_config.decode_extra_lead_rows = cfg_.sim.diffusion.decode_extra_lead_rows;
-    lane_config.denoiser_execution_provider = cfg_.sim.diffusion.execution_provider;
-    // The worker pays the accelerator kernel compilation before it reports READY, so the startup
-    // bound must cover a first-ever compile on this machine.  CPU keeps the historical default.
-    lane_config.planner_ready_timeout_ms = cfg_.sim.diffusion.planner_ready_timeout_ms;
-    // Explicit production noise seed: never a Torch generator-state byte blob, and never all
-    // zeros (the owner replaces an all-zero state with a documented frozen fallback).
-    lane_config.initial_rng_state = {0x9e3779b97f4a7c15ULL, 0xbf58476d1ce4e5b9ULL,
-                                     0x94d049bb133111ebULL, 0x2545f4914f6cdd1dULL};
-    ApplyVelocityGuidanceLaneConfig(cfg_, &lane_config);
-  }
-
-  diffusion_hardware_state_ = hardware_source;
-
-  // The contract-derived evidence identity is captured before the closure is retained.
-  const std::string policy_json = LoadedPolicyJson(*loaded);
-  const std::string descriptor_sha256 = bundle.descriptor_sha256;
-  if (flow_family) {
-    diffusion_payload_ = std::move(loaded->flow);
-  } else {
-    diffusion_payload_ = std::move(loaded->diffusion);
-  }
-  diffusion_lane_config_ = lane_config;
-  // The a+8 menu lists the verified guidance references of this bundle. They are parsed once
-  // here, before any engagement: no control tick reads a file, and a bundle that declares a
-  // reference it cannot verify is refused as a broken install instead of silently listing none.
-  guidance_references_.clear();
-  {
-    std::string reference_error;
-    if (!x2::d5::LoadGuidanceReferences(diffusion_payload_, &guidance_references_, &reference_error)) {
-      return fail("D5 guidance references rejected: " +
-                  (reference_error.empty() ? std::string("unknown load error") : reference_error));
-    }
-  }
-  // Adoption/preflight RETAINS the verified closure and the resolved lane settings.  It does
-  // NOT start the planner worker and does NOT read a live simulator snapshot: only an explicit
-  // a+7 (PREPARE_BOOTSTRAP, serviced on the owner thread) starts a fresh lane.
-  diffusion_policy_name_ = loaded->spec.name;
-  diffusion_policy_model_sha256_ = descriptor_sha256;
-  diffusion_policy_contract_json_ = policy_json;
-  selected_policy_contract_json_ = diffusion_policy_contract_json_;
-  selected_policy_model_sha256_ = diffusion_policy_model_sha256_;
-  optional_policy_contract_jsons_.push_back(diffusion_policy_contract_json_);
   return true;
 }
 
@@ -622,20 +321,6 @@ bool HardwareRuntime::AdoptPreparedPolicies(PreparedLaunch *prepared, std::strin
   if (prepared->vendor) {
     if (!AdoptVendorTrackingPolicy(prepared->vendor.get(), error)) return false;
     vendor_tracking_configured_ = true;
-  }
-  if (prepared->vae) {
-    if (!AdoptVaePolicy(prepared->vae.get(), error)) return false;
-    vae_configured_ = true;
-  }
-  if (prepared->diffusion) {
-    if (!AdoptDiffusionPolicy(prepared->diffusion.get(), error)) return false;
-    diffusion_configured_ = true;
-  }
-  if (prepared->flow) {
-    if (!AdoptFlowPolicy(prepared->flow.get(), error)) return false;
-    // The shared plan-lane flag covers both D5 families; the runner identity is chosen from the
-    // selected bundle family when the policy manager is configured.
-    diffusion_configured_ = true;
   }
   if (prepared->joint_pose) {
     if (!AdoptJointPosePolicy(prepared->joint_pose.get(), error)) return false;
@@ -765,22 +450,15 @@ void HardwareRuntime::ConfigurePolicyManager()
             std::lock_guard<std::mutex> lock(vendor_tracking_adapter_mutex_);
             vendor_tracking_adapter_.HoldReference(false);
             if (vendor_runner_ != nullptr) vendor_runner_->HoldReference(false);
-          } else if (policy == ActivePolicy::VAE_TRACKING) {
-            vae_reference_hold_ = false;
-            if (vae_runner_ != nullptr) vae_runner_->SetReferenceHeld(false);
           }
           return false;
         }
         const ActivePolicy policy = active_policy_.load();
         if (cfg_.sim.settle_s > 0.0 &&
-            (policy == ActivePolicy::TRACKING || policy == ActivePolicy::VENDOR_TRACKING ||
-             policy == ActivePolicy::VAE_TRACKING || ActiveIsPlanLane(policy))) {
+            (policy == ActivePolicy::TRACKING || policy == ActivePolicy::VENDOR_TRACKING)) {
           sim_settle_policy_ = policy;
           sim_settle_start_ = std::chrono::steady_clock::now();
           sim_settle_active_ = true;
-        } else if (policy == ActivePolicy::VAE_TRACKING) {
-          vae_reference_hold_ = false;
-          if (vae_runner_ != nullptr) vae_runner_->SetReferenceHeld(false);
         } else if (policy == ActivePolicy::TRACKING) {
           std::lock_guard<std::mutex> lock(tracking_adapter_mutex_);
           tracking_adapter_.HoldReference(false);
@@ -837,7 +515,7 @@ void HardwareRuntime::ConfigurePolicyManager()
     options.cadence = Cadence{static_cast<double>(cfg_.command.inference_hz), false, 1};
     options.fault_probe = fault_probe;
     // Only the runners built here declare `NeedsTwistCommand()`, which is why the source is
-    // injected here and nowhere else: the JOINT_DEFAULT hold and every diffusion runner keep the
+    // injected here and nowhere else: the JOINT_DEFAULT hold and every manager runner keep the
     // null source and the pre-seam behaviour.
     options.command_source = twist_command_source_;
     return options;
@@ -983,89 +661,6 @@ void HardwareRuntime::ConfigurePolicyManager()
         std::move(options), std::move(adapter), std::make_unique<OrtPolicyEngine>(std::move(engine_config)));
     vendor_runner_ = runner.get();
     register_runner(VendorTrackingRunnerId(), std::move(runner));
-  }
-
-  if (vae_configured_) {
-    register_adapter(PolicyFamilyOwnerName(PolicyFamilyId::VAE_TRACKING));
-    VaeRunnerOptions options;
-    options.source.runner_id = PolicyFamilyOwnerName(PolicyFamilyId::VAE_TRACKING);
-    options.source.adaptor_name = PolicyFamilyOwnerName(PolicyFamilyId::VAE_TRACKING);
-    options.source.generation = 1;
-    options.source.metadata = vae_metadata_;
-    options.source.pipeline_params = vae_pipeline_params_;
-    options.source.gain_multiplier = selected_policy_spec_.effective_gain_multiplier;
-    options.source.inference_dt_s = vae_bundle_.contract.control_period_s;
-    options.source.observation_size = 0;
-    options.source.cadence = Cadence{vae_bundle_.contract.control_hz, true, 1};
-    options.source.fault_probe = fault_probe;
-    options.contract = vae_bundle_.contract;
-    options.sensor_builder = [this](const Observation& observation, VaeSensorSnapshot* sensor,
-                                    std::string* error) {
-      return DecodeSensorSnapshot(observation.values, vae_metadata_.joint_names.size(), sensor, error);
-    };
-    // The runtime-aware decoder preserves the complete sensor snapshot in the tagged observation.
-    options.robot_anchor = Eigen::Quaternionf::Identity();
-    auto motion = std::make_unique<MotionReference>(vae_active_motion_);
-    auto adapter = std::make_unique<VaeTrackingAdapter>();
-    auto engine = std::make_unique<VaeOrtPolicyEngine>(vae_encoder_session_.get(), vae_decoder_session_.get(),
-                                                       vae_bundle_.contract);
-    auto runner = std::make_unique<VaeRunner>(std::move(options), std::move(motion), std::move(adapter),
-                                              std::move(engine));
-    vae_runner_ = runner.get();
-    register_runner(PolicyFamilyOwnerName(PolicyFamilyId::VAE_TRACKING), std::move(runner));
-  }
-
-  if (diffusion_configured_ && diffusion_lane_ != nullptr) {
-    // The lane is shared by the two D5 families; the selected bundle family chooses the manager
-    // runner identity.  A flow bundle never constructs the diffusion runner.
-    const PolicyFamilyId plan_family = PolicyFamilyIdFromCatalog(selected_policy_spec_.family);
-    const char *const plan_owner = PolicyFamilyOwnerName(plan_family);
-    register_adapter(plan_owner);
-    PlanRunnerOptions options;
-    options.runner_id = plan_owner;
-    options.adaptor_name = plan_owner;
-    options.generation = 1;
-    options.observation_size = 0;
-    options.cadence = Cadence{static_cast<double>(cfg_.command.inference_hz), true, 1};
-    options.metadata = diffusion_metadata_;
-    options.pipeline_params = diffusion_pipeline_params_;
-    options.gain_multiplier = selected_policy_spec_.effective_gain_multiplier;
-    options.inference_dt_s = x2::d5::kControlPeriodSeconds;
-    options.input_builder = [this](const Observation& observation, Tick tick, DiffusionRunnerInput* input,
-                                    std::string* error) {
-      if (input == nullptr) {
-        if (error != nullptr) *error = "D5 manager input is null";
-        return false;
-      }
-      input->observation = observation;
-      input->tick = tick;
-      return DecodeSensorSnapshot(observation.values, diffusion_metadata_.joint_names.size(), &input->sensor, error);
-    };
-    options.prepare_source = [this](DiffusionRunnerInput* input, std::string* error) {
-      if (input == nullptr) {
-        if (error != nullptr) *error = "D5 prepare input is null";
-        return false;
-      }
-      std::lock_guard<std::mutex> lock(manager_observation_mutex_);
-      if (!manager_diffusion_observation_valid_) {
-        if (error != nullptr) error->clear();
-        return false;
-      }
-      input->observation = manager_diffusion_observation_;
-      input->tick = policy_manager_tick_.load(std::memory_order_acquire);
-      return DecodeSensorSnapshot(input->observation.values, diffusion_metadata_.joint_names.size(), &input->sensor, error);
-    };
-    if (plan_family == PolicyFamilyId::FLOW_TRACKING) {
-      auto backend = MakeFlowRunnerBackend(diffusion_lane_.get());
-      auto runner = std::make_unique<FlowRunner>(std::move(options), std::move(backend));
-      flow_runner_ = runner.get();
-      register_runner(plan_owner, std::move(runner));
-    } else {
-      auto backend = MakeDiffusionRunnerBackend(diffusion_lane_.get());
-      auto runner = std::make_unique<DiffusionRunner>(std::move(options), std::move(backend));
-      diffusion_runner_ = runner.get();
-      register_runner(plan_owner, std::move(runner));
-    }
   }
 
   if (joint_pose_configured_ && joint_pose_tracker_session_ != nullptr) {

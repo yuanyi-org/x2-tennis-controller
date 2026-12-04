@@ -6,13 +6,11 @@
 
 #include <onnxruntime_cxx_api.h>
 
-#include "x2_rl_deploy_controller/diffusion_bundle.h"
 #include "x2_rl_deploy_controller/hardware_config.h"
 #include "x2_rl_deploy_controller/joint_pose_bundle.h"
 #include "x2_rl_deploy_controller/observation_plan.h"
 #include "x2_rl_deploy_controller/policy_catalog.h"
 #include "x2_rl_deploy_controller/policy_adapter.h"
-#include "x2_rl_deploy_controller/vae_tracking_adapter.h"
 
 /// A session and its validated, immutable contract.  The model is read once into
 /// `model_bytes`; ORT constructs the session from those exact bytes, so a validation/run
@@ -34,17 +32,8 @@ struct LoadedPolicy
   int anchor_body_index{-1};
   std::string anchor_orientation_source;  ///< "pelvis_imu", "pelvis_imu_plus_waist_fk", "torso_imu", or ""
   std::string base_ang_vel_source;        ///< "pelvis_imu" or "torso_imu" (the resolved IMU source)
-  VaeBundlePayload vae;
-  std::unique_ptr<Ort::Session> vae_encoder_session;
-  std::unique_ptr<Ort::Session> vae_decoder_session;
-  /// D5 simulation closure: descriptor, verified asset bytes, frozen statistics and the
-  /// reused bootstrap VAE payload.  Loaded only for PolicyFamily::DIFFUSION_TRACKING.
-  x2::d5::DiffusionBundlePayload diffusion;
-  /// The same D5 closure for PolicyFamily::FLOW_TRACKING.  Each family owns its payload member
-  /// so a flow bundle is never reported or adopted from the diffusion slot.
-  x2::d5::DiffusionBundlePayload flow;
   /// The verified joint-pose closure for PolicyFamily::JOINT_POSE_TRACKING.  It owns its own
-  /// descriptor, statistics, graph bytes and optional recorded reference; no D5 slot is reused.
+  /// descriptor, statistics, graph bytes and optional recorded reference; no other slot is reused.
   x2::joint_pose::JointPoseBundlePayload joint_pose;
   int vendor_end_frame{0};
   int vendor_warmup_frames{0};
@@ -80,11 +69,6 @@ struct PreparedLaunch
   std::unique_ptr<LoadedPolicy> standing_override;
   std::unique_ptr<LoadedPolicy> tracking;
   std::unique_ptr<LoadedPolicy> vendor;
-  std::unique_ptr<LoadedPolicy> vae;
-  /// The D5 simulation bundle when the selected policy is a diffusion_tracking bundle.
-  std::unique_ptr<LoadedPolicy> diffusion;
-  /// The D5 simulation bundle when the selected policy is a flow_tracking bundle.
-  std::unique_ptr<LoadedPolicy> flow;
   /// The joint-pose bundle when the selected policy is a joint_pose_tracking bundle.
   std::unique_ptr<LoadedPolicy> joint_pose;
   bool command_ready{false};

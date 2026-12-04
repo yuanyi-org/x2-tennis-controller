@@ -16,8 +16,7 @@ bool SimHarnessReleaseListener::OnOwnershipChange(const OwnershipChangeEvent& ev
   // engagement event, so it must not release the simulation harness.
   if (event.to_runner == policy_family_owner::kJointDefault) return false;
   const bool due = SimHarnessReleaseDue(options_.sim_configured, options_.observe_only,
-                                        release_attempted(), event.reference_family,
-                                        event.unique_step_accepted);
+                                        release_attempted());
   if (!due) return false;
 
   // SimReleaseHarness exchanges its own one-shot flag before it attempts the file operation.

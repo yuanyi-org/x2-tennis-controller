@@ -22,13 +22,10 @@
 #include "x2_rl_deploy_controller/ball_observation_provider.h"
 #include "x2_rl_deploy_controller/canonical_command_trace.h"
 #include "x2_rl_deploy_controller/command_composition.h"
-#include "x2_rl_deploy_controller/diffusion_controller_lane.h"
 #include "x2_rl_deploy_controller/evidence_log.h"
 #include "x2_rl_deploy_controller/inference_trace.h"
 #include "x2_rl_deploy_controller/hardware_config.h"
 #include "x2_rl_deploy_controller/hardware_sensor_types.h"
-#include "x2_rl_deploy_controller/hardware_state_provider.h"
-#include "x2_rl_deploy_controller/hardware_world_state.h"
 #include "x2_rl_deploy_controller/joint_command_pipeline.h"
 #include "x2_rl_deploy_controller/joint_history.h"
 #include "x2_rl_deploy_controller/mocap_frame_check.h"
@@ -48,9 +45,6 @@
 #include "x2_rl_deploy_controller/policy_manager.h"
 #include "x2_rl_deploy_controller/sim_harness_release_listener.h"
 #include "x2_rl_deploy_controller/source_runners.h"
-#include "x2_rl_deploy_controller/vae_runner.h"
-#include "x2_rl_deploy_controller/diffusion_runner.h"
-#include "x2_rl_deploy_controller/flow_runner.h"
 
 #include "x2_rl_deploy_controller/robot_model.h"
 
@@ -130,65 +124,36 @@ class HardwareRuntime : public rclcpp::Node
   /// Opt-in debug instrumentation; otherwise this uses the unchanged rclcpp::spin path.
   void Spin();
 
-  /// The measured root-state provider. Null unless the config declares the
-  /// `hardware.root_state` block.  A D5 launch that declares it reads its complete measured
-  /// world state from it (see `diffusion_uses_hardware_state`); every other launch keeps the
-  /// evidence-only behaviour.
-  const x2::d5::HardwareStateProvider *root_state_provider() const { return root_state_provider_.get(); }
-
-  /// True when this launch takes its D5 measured world state from the hardware measured-state
-  /// source (the `hardware.root_state` declaration) instead of the simulator snapshot.
-  bool diffusion_uses_hardware_state() const { return diffusion_hardware_state_; }
-
   /// Which policy the observation/inference/pipeline currently run. Switched only at RL
-  /// engagement (keyboard 'a'+'3' standing, 'a'+'4' the selected bundle - a PPO tracking
-  /// model or a vae_tracking bundle, 'a'+'5' SDK vendor tracking, 'a'+'7' the D5 plan
-  /// bundle's frozen reference bootstrap); a command run that has no selected bundle stays
-  /// STANDING. An observe-only run keeps mode OBSERVE_ONLY and may select VAE_TRACKING only to
-  /// exercise an un-published diagnostic VAE session; the D5 lane refuses observe-only.
+  /// engagement (keyboard 'a'+'3' standing, 'a'+'4' the selected PPO tracking model, 'a'+'5' the
+  /// SDK vendor tracking policy, 'a'+'7' the joint-pose bundle); a command run that has no
+  /// selected bundle stays STANDING.
   enum class ActivePolicy
   {
     STANDING,
     TRACKING,
     VENDOR_TRACKING,
-    VAE_TRACKING,
-    DIFFUSION_TRACKING,
-    FLOW_TRACKING,
-    JOINT_POSE_TRACKING,
+    JOINT_POSE_TRACKING = 6,
     /// The tennis family: the same velocity runner and adapter as STANDING, over the 105-wide
     /// export whose last observation term is `ball_pos`.  It is a separate value so the evidence
     /// and the console report the tennis policy while it runs, never the standing one.
-    TENNIS
+    TENNIS = 7
   };
-  // The policy-family host seam (plan R7) names the same families in the same numeric
-  // order, so `ActivePolicyFamily` is one static_cast and no table can drift.  The family id
-  // and its names then live in the family's own file instead of in this header.
+  // The policy-family host seam (plan R7) names the same families in the same numeric order, so
+  // `ActivePolicyFamily` is one static_cast and no table can drift.  The family id and its names
+  // then live in the family's own file instead of in this header.
   static_assert(static_cast<int>(ActivePolicy::STANDING) == static_cast<int>(PolicyFamilyId::STANDING),
                 "ActivePolicy::STANDING must match PolicyFamilyId::STANDING");
   static_assert(static_cast<int>(ActivePolicy::TRACKING) == static_cast<int>(PolicyFamilyId::TRACKING),
                 "ActivePolicy::TRACKING must match PolicyFamilyId::TRACKING");
   static_assert(static_cast<int>(ActivePolicy::VENDOR_TRACKING) == static_cast<int>(PolicyFamilyId::VENDOR_TRACKING),
                 "ActivePolicy::VENDOR_TRACKING must match PolicyFamilyId::VENDOR_TRACKING");
-  static_assert(static_cast<int>(ActivePolicy::VAE_TRACKING) == static_cast<int>(PolicyFamilyId::VAE_TRACKING),
-                "ActivePolicy::VAE_TRACKING must match PolicyFamilyId::VAE_TRACKING");
-  static_assert(static_cast<int>(ActivePolicy::DIFFUSION_TRACKING) ==
-                    static_cast<int>(PolicyFamilyId::DIFFUSION_TRACKING),
-                "ActivePolicy::DIFFUSION_TRACKING must match PolicyFamilyId::DIFFUSION_TRACKING");
-  static_assert(static_cast<int>(ActivePolicy::FLOW_TRACKING) ==
-                    static_cast<int>(PolicyFamilyId::FLOW_TRACKING),
-                "ActivePolicy::FLOW_TRACKING must match PolicyFamilyId::FLOW_TRACKING");
   static_assert(static_cast<int>(ActivePolicy::JOINT_POSE_TRACKING) ==
                     static_cast<int>(PolicyFamilyId::JOINT_POSE_TRACKING),
                 "ActivePolicy::JOINT_POSE_TRACKING must match PolicyFamilyId::JOINT_POSE_TRACKING");
   static_assert(static_cast<int>(ActivePolicy::TENNIS) ==
                     static_cast<int>(PolicyFamilyId::TENNIS),
                 "ActivePolicy::TENNIS must match PolicyFamilyId::TENNIS");
-  /// The two D5 families share one plan lane and one set of lane state.  The runner identity is
-  /// what differs, so every site that means "the plan lane owns the command" asks this.
-  static bool ActiveIsPlanLane(ActivePolicy p)
-  {
-    return p == ActivePolicy::DIFFUSION_TRACKING || p == ActivePolicy::FLOW_TRACKING;
-  }
   /// The host seam's family id for one ActivePolicy value.
   static constexpr PolicyFamilyId ActivePolicyFamily(ActivePolicy p)
   {
@@ -238,9 +203,6 @@ class HardwareRuntime : public rclcpp::Node
   bool LoadPolicy();
   bool LoadTrackingPolicy();
   bool LoadVendorTrackingPolicy();
-  /// Load the selected named VAE bundle through the same checked-byte loader path
-  /// (PrepareControllerLaunch) and adopt its encoder/decoder sessions, contract and motion table.
-  bool LoadVaePolicy();
   // Adopt the already-validated sessions/specs/metadata from a PrepareControllerLaunch
   // payload. Moves each LoadedPolicy's checked byte-backed session into the runtime fields
   // that LoadPolicy/LoadTrackingPolicy/LoadVendorTrackingPolicy would otherwise fill, so the
@@ -250,40 +212,24 @@ class HardwareRuntime : public rclcpp::Node
   void AdoptStandingPolicy(LoadedPolicy *loaded);
   bool AdoptTrackingPolicy(LoadedPolicy *loaded, std::string *error);
   bool AdoptVendorTrackingPolicy(LoadedPolicy *loaded, std::string *error);
-  bool AdoptVaePolicy(LoadedPolicy *loaded, std::string *error);
-  /// Adopt the selected D5 simulation bundle: build the ROS-free lane (models, packer, owner
-  /// runtime, planner worker and snapshot reader) from the checked closure plus the config's
-  /// explicit simulation state-provider settings.
-  bool AdoptDiffusionPolicy(LoadedPolicy *loaded, std::string *error);
-  /// Adopt a flow_tracking bundle into the same plan lane.  The closure lives in the policy's flow
-  /// payload and the lane configuration is the shared plan-engine setup; the flow runner is
-  /// chosen at the runner construction site from the selected bundle family.
-  bool AdoptFlowPolicy(LoadedPolicy *loaded, std::string *error);
   /// Adopt one verified joint-pose closure: retain the tracker session, metadata, statistics and
   /// reference bytes, then hand the family contract to the registered host.  It adds no
   /// state-source or launch-mode gate; the descriptor declares none.
   bool AdoptJointPosePolicy(LoadedPolicy *loaded, std::string *error);
-  /// Build the VAE lane's metadata and pipeline parameters from the checked bundle contract,
-  /// and refuse the bundle when the JOINT_DEFAULT pose the pre-RL preparation actually holds
-  /// is not the bundle's nominal pose. Never substitutes standing gains for the bundle's.
-  bool ValidateVaeJointDefaultCompatibility(std::string *error) const;
   // Shared constructor tail run by both the resolve path and the prepared-payload path:
   // joint tables, native profile, pipeline/safety, evidence manifest, IO, and threads.
   void ConstructRuntime();
   void BuildJointTables();
   void CreateSubscriptions(const rclcpp::QoS &qos);
   void CreatePublishers(const rclcpp::QoS &qos);
-  /// Log one root-state line (values, or the provider's refusal reason) at the control
-  /// loop's bounded rate. Evidence only; it never feeds a command.
-  void RecordRootStateEvidence();
   /// Log one ball-estimate line (the estimate the observation is built from, or the provider's
   /// refusal reason) at the control loop's bounded rate, including how many observations have
   /// carried the zero placeholder for a missing ball. Evidence only; it never feeds a command.
   void RecordBallObservationEvidence();
   /// Run every evidence record: the bounded-rate lines, and the per-tick warning-only mocap frame
-  /// self-check. Evidence only: it reads sensors and providers, and never a command, a policy input
-  /// or a sentence of the D5 lane.  It is called once per control tick before every `continue`, so
-  /// the self-check sees every tick.
+  /// self-check. Evidence only: it reads sensors and providers, and never a command or a policy
+  /// input.  It is called once per control tick before every `continue`, so the self-check sees
+  /// every tick.
   void RecordBoundedEvidence(long long now_us);
 
   /// The motion-capture frame self-check: one call per control tick.  It consumes the console's 'c'
@@ -291,43 +237,6 @@ class HardwareRuntime : public rclcpp::Node
   /// hinges, runs `CheckMocapFrame`, and reports the window's pass/fail counts.  It never changes a
   /// mode or a command; `MocapFrameCheckWindow` owns the counts.
   void RecordMocapFrameCheck(long long now_us);
-
-  // --- hardware measured world state (D5 hardware source) -----------------------------
-
-  /// Read one complete measured world state for the D5 lane, from the provider's validated
-  /// estimator sample plus the current HAL sensor snapshot.  This is the lane's ONLY hardware
-  /// state seam.  It records the failure (or clears it) on the way through, so the owner thread
-  /// can end an engagement whose measured state disappeared.
-  bool ReadHardwareStateSnapshot(x2::d5::SimWorldSnapshot *snapshot, std::string *error);
-
-  /// Admission check for a+7 and a+8 on a hardware-source launch: the measured state must be
-  /// usable now, which includes the provider's readiness gate when `hardware.root_state`
-  /// declares `require_ready: true`.  Reads no assembler state and mutates nothing.
-  bool HardwareStateAdmissible(std::string *reason) const;
-
-  /// Explicit relative-height reset of the hardware assembler.  Called when a preparation is
-  /// admitted and whenever a read refused, so the next measured state starts a fresh origin.
-  void ResetHardwareStateOrigin();
-
-  /// True while the last hardware measured-state read failed.  Guarded by
-  /// `hardware_state_mutex_` for the reason text; the owner thread reads the flag only.
-  bool HardwareStateFailed(std::string *reason) const;
-
-  /// Owner-thread service for a lost hardware measured state: cancel the D5 candidates built from
-  /// it, suppress further D5 dispatch, and end the engagement through the existing standing
-  /// handover.  The standing one-shot is consumed only by an ACCEPTED handover request, so a
-  /// refused request leaves room for a bounded later attempt.
-  void ServiceHardwareStateLoss();
-
-  /// Cancel the manager's warming D5 preparation in fact: the manager drops its warming successor
-  /// and asks the D5 runner to leave the preparation, so a recovered measured state can never
-  /// promote D5 without a fresh explicit operator request.  The standing owner is untouched.
-  /// Takes the policy-manager lock; call it only from the owner thread and never while that lock
-  /// is held.
-  bool CancelDiffusionPreparation(std::string *error);
-
-  /// One throttled hardware-state line, so a stuck retry stays visible without flooding the log.
-  void LogHardwareStateLoss(long long now_us, const std::string &text);
 
   // Pipeline parameters in a given joint order (limits are name-keyed and shared;
   // the measured native-profile JD arrays are ordered by the argument joint order).
@@ -422,7 +331,6 @@ class HardwareRuntime : public rclcpp::Node
   void StopThreads();
   void RestoreTerminal();
   void HandleKey(char key);
-  void HandleMenuKey(char key);
   void PrintHelp();
   void PrintStatus();
 
@@ -434,11 +342,8 @@ class HardwareRuntime : public rclcpp::Node
   void RequestStandingPolicy();
   void RequestTrackingPolicy(bool with_recovery = false);
   void RequestVendorTrackingPolicy();
-  /// The flow family's unguided plan request: the host decides the ordered refusals, then the
-  /// shared plan-lane request queues the same a+7 preparation a diffusion bundle uses.
-  void RequestFlowPolicy();
   /// The joint-pose family's a+7 request.  The host owns the ordered refusals; this method owns
-  /// the manager ownership request and the mode/evidence effects, exactly like RequestFlowPolicy.
+  /// the manager ownership request and the mode/evidence effects, exactly like the other families.
   void RequestJointPosePolicy();
   /// The tennis family's a+t request.  The host owns the ordered refusals, including the gate on
   /// a first ball estimate; this method owns the manager ownership request and the mode/evidence
@@ -448,121 +353,6 @@ class HardwareRuntime : public rclcpp::Node
   /// its own byte (see HandleKey), so this only names the runtime method that performs the
   /// effects for the family the host selected - one line per family, and no rule of its own.
   void RequestFamilyEngage(PolicyFamilyId family);
-  /// Open the operator member picker for the selected VAE bundle. Both a+4 and a+6 use the
-  /// menu; the latter carries its recovery request through the eventual commit.
-  void OpenVaeMemberMenu(bool with_recovery);
-
-  // --- D5 simulation lane (keyboard a+7 prepare, a+8 guided preparation) --------------
-
-  /// a+7: queue the reference bootstrap. The keyboard thread only enqueues: the engagement
-  /// (worker start, anchor read, pipeline init) runs on the 50 Hz owner thread, so a stop key is
-  /// never delayed. The initial owner is the existing JOINT_DEFAULT hold or the standing RL
-  /// policy, never a new hold controller; a mid-RL switch keeps the standing lane's near-stillness
-  /// gate. Any guidance selection is dropped first, so the unguided entry can never inherit
-  /// keyframe conditioning.
-  void RequestDiffusionBootstrap();
-
-  /// a+8: open the verified guidance reference menu of the selected D5 bundle. Admission is
-  /// standing-only (plan section 2): opening mutates nothing, and the standing policy keeps
-  /// command ownership until the manager accepts the first guided action.
-  void OpenGuidanceReferenceMenu();
-  void PrintGuidanceReferenceMenu();
-
-  /// a+8 menu commit: install the selected reference on the lane and queue the guided
-  /// preparation. Returns false (menu stays open) for an unknown id or a lane refusal.
-  bool SelectGuidanceReference(const std::string &token);
-
-  /// Queue the guided preparation after the lane copied a selection. The lane's own selection
-  /// decides the episode mode (guided bootstrap instead of the unguided one), so a guided
-  /// selection can never leak silently into an unguided preparation.
-  void RequestGuidedPreparation();
-
-  /// Drop an installed guidance selection (menu cancel, refused preparation, a+7). It touches no
-  /// accepted plan and no running lane, and it declines while a preparation is in flight (that
-  /// lane is owned by the runner's thread; its own Standby or the next refusal clears it). The
-  /// lane's Standby/Release clear it on the lifecycle paths (standing handover, reset,
-  /// stop-and-restart).
-  void ClearGuidanceSelection(const char *reason);
-
-  /// Drop an installed root-velocity selection (a+7, a refused preparation, a stop).  It closes the
-  /// armed console with it and declines while a preparation is in flight, exactly like
-  /// `ClearGuidanceSelection`.
-  void ClearVelocitySelection(const char *reason);
-
-  /// a+9: install the root-velocity selection on the lane, queue the preparation and arm the modal
-  /// console.  The admission rules are the a+7 rules plus the configuration gate
-  /// (`diffusion.velocity_guidance.enabled`), and the mode is reference-free, so no clip selection
-  /// is required.  The keyboard thread only admits, installs the selection and queues the one
-  /// lifecycle request, exactly as the a+8 commit does, so '0'/'1' keep their stop priority.  The
-  /// console is modal from this point until a stop, a policy handover or a reset closes it.
-  void RequestVelocityGuidance();
-  /// Set the direction of an armed console (`w`/`a`/`s`/`d`).  A no-op unless the console is
-  /// armed, so a stray byte can never retarget a later engagement.
-  void SetVelocityGuidanceDirection(x2::d5::VelocityGuidanceDirection direction);
-  /// Close the console and forget its direction.  Every stop, policy handover and reset calls
-  /// this, so the modal guard cannot outlive the engagement it belongs to.
-  void CloseVelocityGuidanceConsole(const char *reason);
-  /// Owner-thread duty: hand a changed armed direction to the installed engagement.  This is the
-  /// only path from the console to the owner runtime; the lane keeps the direction itself while
-  /// the preparation is still in flight, so a byte that arrives before the engagement exists is
-  /// not lost.
-  void ForwardVelocityGuidanceDirection();
-  /// Write the velocity-guidance manifest fields from the current host state.  The engagement
-  /// frame, the world goal and the gradient norms are the owner runtime's measurements, read
-  /// through one narrow accessor; a value that does not exist yet is a state word, not a number.
-  void PublishVelocityGuidanceManifest();
-
-  /// Guided handover, evaluated once per owner tick: true when the guided episode reported its
-  /// `f+16` keyframe out of range, OR the measured pelvis tilt is past the rescue limit, and the
-  /// standing handover has not been requested yet.
-  bool GuidanceHandoverReady() const;
-  /// True when the measured pelvis tilt alone asks for the handover (`PostureRescueDue`).  The
-  /// caller uses it to name the trigger in the log and the evidence file.
-  bool PostureRescueDueNow() const;
-  /// Effective `endpoint_handover_tilt_deg`: the configured rescue limit, 180 = trigger disabled.
-  double EndpointHandoverTiltLimitDeg() const;
-  /// Request the standing handover exactly once through the existing automatic handover pattern.
-  /// No velocity gate: the handover is not delayed for near-stillness, and no new diffusion plan
-  /// is built afterwards. The already-accepted guided plan stays the only fallback until the
-  /// manager commits the standing successor.  `trigger` names the cause in the log and evidence.
-  bool ExecuteGuidanceEndpointHandover(const char *trigger);
-
-  /// 50 Hz owner-thread service for the queued a+7/a+8 lifecycle requests. Runs the engagement,
-  /// the discarded warmup (once, after the frozen eight-pair prefix) and, for a guided request,
-  /// the alignment + frame-zero keyframe installation of the selected reference. The explicit
-  /// a+7/a+8 request is the only place a fresh lane (worker start + bootstrap) is made.
-  void ServiceDiffusionStartupRequest();
-
-  /// Simulator reset detected by the D5 lane (an invalidated/reset packet or a changed
-  /// model/trial identity).  Suppresses dispatch, clears history/pending work and closes/reaps
-  /// the exact worker on the owner path, then enters the existing fail-closed latched-damping
-  /// stop.  It selects NO replacement policy and never re-prepares D5: the operator must act
-  /// explicitly (restart, then 'a'+'3' or 'a'+'7').  No automatic recovery of any kind.
-  void HandleDiffusionReset();
-
-  /// Drop the D5 command identity (stop/latch/policy switch): nothing built before this point
-  /// may be commanded afterwards.
-  void InvalidateDiffusionCommands();
-
-  /// Preload the selected D5 decoder, encoder and persistent planner worker during startup.
-  /// No simulator snapshot or owner lifecycle is required at this stage.
-  bool PreloadDiffusionLane(std::string *error);
-
-  /// Build (or rebuild) the D5 lane from the retained closure and start its owner runtime.  The
-  /// decoder and planner worker are normally already preloaded during startup.
-  bool EnsureDiffusionLane(std::string *error);
-
-  /// Invalidate D5 commands and close/reap the lane's worker.  A later prepare builds a new
-  /// lane: the owner runtime is terminal after Release, exactly like a reset on the other lanes.
-  void StopDiffusionLane(const std::string &reason);
-
-  /// Fresh measured sensor snapshot for the D5 lane, copied from the snapshot the control loop
-  /// assembled (the same board values; never a second sensor read).
-  bool DiffusionSensorSnapshot(VaeSensorSnapshot *sensor) const;
-  void PrintVaeMemberMenu();
-  void EchoMenuInput();
-  /// Commit one validated bundle member after re-running the state classifier at commit time.
-  void RequestVaePolicy(int member_index, bool with_recovery);
   // Probe inference for the tracking reference at a motion frame: the model's reference
   // outputs depend only on time_step, so the observation can be zeroed.
   bool ProbeTrackingReference(double time_step, Eigen::VectorXf *ref_pos, Eigen::VectorXf *ref_vel,
@@ -582,28 +372,6 @@ class HardwareRuntime : public rclcpp::Node
   /// short switch blend, and blends from the currently measured pose and published gains.
   /// Returns false (refused, warning logged, nothing changed) when the gate fails.
   bool SwitchActivePolicy(bool to_tracking);
-
-  // --- VAE lane (named v2 bundle: encoder + decoder + preloaded motion table) ----------
-
-  /// True while the simulation settle hold pins the reference: an armed start-frame hold or
-  /// a running settle window. The lane keeps producing fresh policy steps; only the
-  /// MotionReference clock is held.
-  bool VaeReferenceHeld() const;
-
-  /// Observe-only diagnostic session: arm the adapter on the measured anchor and switch the
-  /// pipeline to the bundle's metadata once the sensors are ready. Constructs no publisher,
-  /// enters no RL state and writes no simulation harness file.
-  bool EnsureVaeObserveOnlySession(std::string *error);
-
-  /// Drop any outstanding request (operator stop, latch, engagement or policy switch).
-  void InvalidateVaeRequests();
-
-  /// Publish the manifest fields that name one bundle member (its contract, motion table and
-  /// parity fixture) plus that member's clip length. Called with member 0 at startup and with
-  /// the member the operator committed at every engagement, so the run manifest can never keep
-  /// naming the startup member after a later commit. Bundle-wide identity (descriptor and
-  /// graph hashes, model id, policy name, gains) is not touched here.
-  void PublishVaeMemberManifest(const VaeMemberPayload &member);
 
   // Simulation wrapper state (config `sim:` block; inert in every robot config). The
   // harness release is one-shot per process (the bandhook shim latches it anyway, but the
@@ -628,12 +396,6 @@ class HardwareRuntime : public rclcpp::Node
   double                             recovery_blend_s_{0.0};
   long long                          recovery_switch_seq_{0};
   long long                          recovery_switch_us_{0};
-  // VAE handover bookkeeping (config `recovery:`, read identically by sim and robot configs).
-  // The endpoint is the bundle's known frame count. `recovery_triggered_` is shared with the
-  // PPO lane because only one motion lane can be active at a time and arming resets it.
-  bool                               vae_recovery_armed_{false};
-  long long                          vae_handover_frame_{0};
-  double                             vae_recovery_blend_s_{0.0};
 
   /// Sim wrapper: one-shot harness release (bandhook ctrl file). Called from the control
   /// loop on the first accepted TRACKING inference after engagement — the reference has
@@ -678,24 +440,6 @@ class HardwareRuntime : public rclcpp::Node
   /// session. Called from RequestTrackingPolicy(with_recovery=true) or by keyboard a+6.
   void ArmRecovery();
 
-  /// True when an a+6 request can be honoured for the loaded VAE bundle: a known clip length
-  /// (motion frame count) plus a configured standing policy to hand over to.
-  bool VaeRecoveryAvailable() const;
-
-  /// Arm the VAE->standing handover for the current engagement ('a'+6, or automatically when
-  /// `recovery.enabled` is set). The handover frame comes from the bundle's KNOWN clip length,
-  /// `frame_count - round(early_s * fps)`, so no ONNX probe is involved and the same values
-  /// hold in simulation and on the robot.
-  void ArmVaeRecovery();
-
-  /// True when the armed VAE handover should fire: the accepted-step clock has reached the
-  /// handover frame. The standing policy is not evaluated until after this switch.
-  bool VaeRecoveryHandoverReady();
-
-  /// Execute the VAE->standing handover: the last accepted tracking raw action remains the
-  /// standing policy's initial previous-action input, then standing starts on the next cycle.
-  bool ExecuteVaeRecoveryHandover();
-
   // --- helpers -----------------------------------------------------------------------
   static long long NowUs();
   static long long UsOfStamp(int32_t sec, uint32_t nsec);
@@ -703,10 +447,10 @@ class HardwareRuntime : public rclcpp::Node
   void RecordSample(long long worst_sensor_age_us);
 
   /// The last accepted raw action of the manager's current owner, for the evidence record.
-  /// Source-family runners expose their accepted previous action; the D5 lane exposes its last
-  /// committed action. The JOINT_DEFAULT hold has no raw action and returns empty, as does an
-  /// unknown owner or a lane that is gone. Called from the manager thread after Tick() returned,
-  /// so the manager holds no runner lock during inference.
+  /// Source-family runners expose their accepted previous action. The JOINT_DEFAULT hold has no
+  /// raw action and returns empty, as does an unknown owner or a lane that is gone. Called from
+  /// the manager thread after Tick() returned, so the manager holds no runner lock during
+  /// inference.
   std::vector<double> OwnerAcceptedRawAction(const std::string &owner) const;
 
   // --- members -----------------------------------------------------------------------
@@ -733,9 +477,6 @@ class HardwareRuntime : public rclcpp::Node
   TrackingRunner *tracking_runner_{nullptr};
   VendorRunner *vendor_runner_{nullptr};
   JointDefaultRunner *joint_default_runner_{nullptr};
-  VaeRunner *vae_runner_{nullptr};
-  DiffusionRunner *diffusion_runner_{nullptr};
-  FlowRunner *flow_runner_{nullptr};
   JointPoseRunner *joint_pose_runner_{nullptr};
 
   /// The operator velocity intent (`command.twist`), created once and shared by every velocity
@@ -755,17 +496,6 @@ class HardwareRuntime : public rclcpp::Node
   mutable std::mutex   manager_evidence_mutex_;
   ManagerEvidenceCache manager_evidence_cache_;
 
-  mutable std::mutex manager_observation_mutex_;
-  Observation manager_vae_observation_;
-  Observation manager_diffusion_observation_;
-  bool manager_vae_observation_valid_{false};
-  bool manager_diffusion_observation_valid_{false};
-  // Reason the last per-tick diffusion observation build failed, if any.  Guarded by
-  // manager_observation_mutex_.  Diagnostic only: it never changes what is submitted.
-  std::string manager_diffusion_observation_error_;
-  // True from the moment a D5 warm request is accepted until the manager commits the D5 lane.
-  // Used only to bound the once-per-second D5 diagnostic line.
-  std::atomic<bool> diffusion_warm_pending_{false};
 
   // Model + adapter.
   std::shared_ptr<Ort::Env>     ort_env_;
@@ -815,105 +545,6 @@ class HardwareRuntime : public rclcpp::Node
   JointCommandPipeline::Params   tracking_pipeline_params_;
   std::vector<std::string>       tracking_body_names_;
   long long                      tracking_ref_seq_{-1};       // last reference consumed
-
-  // Optional VAE tracking lane: a named v2 bundle (encoder + decoder + preloaded motion
-  // table). Both graphs run only in the 50 Hz inference worker.
-  bool vae_configured_{false};
-  std::unique_ptr<Ort::Session> vae_encoder_session_;
-  std::unique_ptr<Ort::Session> vae_decoder_session_;
-  VaeBundlePayload vae_bundle_;
-  /// The motion table of the member this engagement plays. A copy of the selected member's
-  /// motion is re-bound at every engagement; the bundle's member tables stay pristine.
-  MotionReference vae_active_motion_;
-  VaeTrackingAdapter vae_adapter_;
-  PolicyMetadata vae_metadata_;
-  JointCommandPipeline::Params vae_pipeline_params_;
-  std::string vae_policy_contract_json_;
-  std::string vae_policy_model_sha256_;
-  std::string vae_policy_name_;
-  // Serializes every vae_adapter_/MotionReference access: the control loop builds a request
-  // from one sensor snapshot and accepts results, while the keyboard thread begins and
-  // invalidates engagements.
-  mutable std::mutex vae_adapter_mutex_;
-  VaeStepClock vae_step_clock_;        // guarded by vae_adapter_mutex_
-  long long vae_last_request_us_{0};   // guarded by vae_adapter_mutex_
-  // Request handed to the inference worker; the worker copies it and clears the flag under
-  // obs_mutex_, so both graphs consume the fields of that one object.
-  VaeInferenceRequest vae_pending_request_;
-  bool vae_request_pending_{false};
-  // Reference hold armed at engagement for the simulation settle window (inert otherwise).
-  std::atomic<bool> vae_reference_hold_{false};
-  // Observe-only diagnostic session (selected VAE with --observe-only).
-  bool vae_diagnostic_started_{false};
-  // Diagnostic trace throttle: the 500 Hz repeat of an accepted step is reported once.
-  bool vae_duplicate_trace_pending_{false};
-
-  // Optional D5 plan lane (config sim.diffusion + a named diffusion_tracking or flow_tracking
-  // bundle). The lane owns the frozen bootstrap encoder/decoder, the reference motion, the
-  // planner worker and the simulator snapshot reader; the controller keeps command ownership and
-  // the existing gains/blends/watchdogs.  This flag is set for both D5 families; the selected
-  // bundle family chooses the manager runner identity.
-  bool                                  diffusion_configured_{false};
-  std::unique_ptr<DiffusionControllerLane> diffusion_lane_;
-  /// The verified closure is retained for the whole process: the lane itself is rebuildable
-  /// after a reset or switch, and the worker reads the denoiser asset path from it.
-  x2::d5::DiffusionBundlePayload        diffusion_payload_;
-  DiffusionLaneConfig                   diffusion_lane_config_;
-  std::vector<std::unique_ptr<DiffusionControllerLane>> diffusion_retired_lanes_;
-  PolicyMetadata                        diffusion_metadata_;
-  JointCommandPipeline::Params          diffusion_pipeline_params_;
-  std::string                           diffusion_policy_name_;
-  std::string                           diffusion_policy_contract_json_;
-  std::string                           diffusion_policy_model_sha256_;
-  /// True while the bootstrap reference path drives the command (a+7 up to the frozen eight-pair
-  /// prefix). The owner thread clears it when the prefix completes: nothing may keep executing an
-  /// unrecorded reference command.
-  std::atomic<bool>                     diffusion_reference_active_{false};
-  /// Queued a+7/a+8 lifecycle request. The keyboard thread only sets this; the 50 Hz owner thread
-  /// executes it. The lane's own guidance selection distinguishes the guided a+8 preparation from
-  /// the unguided a+7 one, so the queue carries no mode payload.
-  std::atomic<x2::d5::DiffusionStartupRequest> diffusion_request_{
-      x2::d5::DiffusionStartupRequest::NONE};
-  /// a+9 console state: the keyboard half of the root-velocity engagement.  While prepared,
-  /// `w`/`a`/`s`/`d` are modal and `velocity_guidance_direction_` is the goal the engagement
-  /// carries.  Both are cleared by every stop, policy handover and reset.
-  std::atomic<bool> velocity_guidance_prepared_{false};
-  /// Direction the owner thread last forwarded to the installed engagement (an `int` copy of the
-  /// enum, -1 when none).  Owner-thread only, so the console never reads or writes it.
-  int velocity_guidance_forwarded_{-1};
-  /// The engagement's evidence as the owner thread last read it.  The owner runtime is not thread
-  /// safe, so the manifest writer (which also runs on the console thread) formats this cache and
-  /// never calls into the runtime itself; the mutex guards the hand-off between the two threads.
-  /// The cache survives a close on purpose: the manifest is written once, at Finalize, so a run's
-  /// only chance to record the engagement's own measurements is the copy taken while it ran.
-  x2::d5::DiffusionOwnerRuntime::VelocityEvidence velocity_guidance_evidence_;
-  mutable std::mutex                    velocity_guidance_evidence_mutex_;
-  /// Owner-thread only.  Last cached evidence that was published to the manifest, so a refresh
-  /// publishes once per accepted plan (and once when the frame latches) instead of at 50 Hz.
-  bool          velocity_guidance_published_{false};
-  std::uint64_t velocity_guidance_published_plans_{0};
-  bool          velocity_guidance_published_latched_{false};
-  std::atomic<x2::d5::VelocityGuidanceDirection> velocity_guidance_direction_{
-      x2::d5::VelocityGuidanceDirection::FORWARD};
-  /// The verified guidance references of the selected bundle, in descriptor order, loaded once
-  /// during adoption. The a+8 menu lists their display ids and a commit hands the selected table
-  /// to the lane; empty for a bundle that declares none.
-  std::vector<x2::d5::LoadedGuidanceReference> guidance_references_;
-  /// True while the a+8 menu (not the VAE member menu) owns the shared menu buffer.
-  bool                                  guidance_menu_{false};
-  /// The guided endpoint handover is requested exactly once per engagement, like the existing
-  /// recovery handover. Cleared when a guided preparation is admitted.
-  std::atomic<bool>                     guidance_endpoint_handover_{false};
-  /// Set once per engagement when the endpoint handover is deferred by the posture gate, so the
-  /// deferral is reported once instead of every control cycle.
-  /// Set once when a detected simulator reset has been handled: the lane is already stopped and
-  /// the fail-closed latched-damping stop is already entered, so the 50 Hz owner path must not
-  /// repeat the close/reap and the evidence report on every cycle.
-  std::atomic<bool>                     diffusion_reset_handled_{false};
-  /// 50 Hz control tick the D5 owner identity is anchored to (strictly increasing).
-  std::atomic<x2::d5::SourceTick>       diffusion_control_tick_{0};
-  /// Sequence number of the last inference result whose command receipt was applied.
-  long long                             diffusion_receipt_seq_{-1};
 
   // Optional joint-pose family (a named joint_pose_tracking bundle).  One reference-free tracker
   // graph, one reference source and one runner; it has no lane and declares no measured-state
@@ -1021,32 +652,7 @@ class HardwareRuntime : public rclcpp::Node
     long long       created_us{0};
     double          inference_ms{0.0};
     bool            valid{false};
-    // VAE lane: the immutable request this result was produced from. The control path
-    // re-verifies these fields before commanding the action.
-    bool            has_vae_request{false};
-    std::string     vae_policy_id, vae_model_id, vae_contract_id;
-    uint64_t        policy_step_token{0};
-    int             reference_frame{-1};
-    int64_t         vae_source_time_us{0};
-    std::vector<float> vae_reference;
-    std::vector<float> vae_conditioning;
-    std::vector<float> vae_previous_action;
-    std::vector<float> latent;
-    // D5 lane: this result carries the identity the 500 Hz loop returns to the receipt mailbox.
-    // `diffusion_kind` selects what the token means: 0 = produced bootstrap command token,
-    // 1 = dispatched owner execution id. The 500 Hz loop never touches D5 history, the reference
-    // clock or the owner runtime.
-    bool                            has_diffusion_command{false};
-    int                             diffusion_kind{0};
-    std::uint64_t                   diffusion_token{0};
   };
-
-  /// Command-path acceptance of one VAE inference result: re-verify identity, generation and
-  /// policy-step token against the immutable request, advance the reference clock exactly once
-  /// for a unique accepted step, and attribute the outcome in the diagnostic trace. Returns
-  /// false when the result must not be commanded (the caller holds damping, exactly as for a
-  /// missing matching inference). Declared after InferenceResult because it takes it by value.
-  bool EvaluateVaeResult(const InferenceResult &result, VaeStepVerdict *verdict, std::string *error);
 
   std::mutex        inference_mutex_;
   InferenceResult   latest_inference_;
@@ -1056,20 +662,6 @@ class HardwareRuntime : public rclcpp::Node
   std::atomic<ActivePolicy> active_policy_{ActivePolicy::STANDING};
   std::atomic<unsigned long long> engagement_generation_{0};
   ActivePolicy              sim_settle_policy_{ActivePolicy::STANDING};
-
-  // Observation cache: the worker reads this snapshot prepared by the control loop.
-  // mutable: the const query DiffusionSensorSnapshot() reads the published snapshot under this
-  // lock, exactly like the other const observers below.
-  mutable std::mutex obs_mutex_;
-  Eigen::VectorXf    obs_snapshot_;
-  // D5 lane: the same board values as obs_snapshot_, in the shape the reference/conditioning
-  // builder consumes. One sensor read, one spelling of the measured vectors.
-  VaeSensorSnapshot  obs_diffusion_sensor_{};
-  bool               obs_diffusion_sensor_valid_{false};
-  ActivePolicy       obs_policy_{ActivePolicy::STANDING};
-  unsigned long long obs_engagement_generation_{0};
-  bool               obs_valid_{false};
-  std::string        obs_error_;
 
   // Previous accepted raw action (design section 4.4).
   Eigen::VectorXf    prev_action_;
@@ -1094,10 +686,6 @@ class HardwareRuntime : public rclcpp::Node
   bool requires_torso_imu_{false};
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr chest_imu_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr joy_sub_;
-  // Measured root state (Stage A). Non-null only when the config declares
-  // `hardware.root_state`; created with this node, exactly like the subscriptions above.
-  std::unique_ptr<x2::d5::HardwareStateProvider> root_state_provider_;
-  long long root_state_evidence_us_{0};
   // Tennis ball estimate (Stage 2a). Non-null only when the config declares
   // `hardware.ball_observation`; it feeds whichever ball term the export declares.  The source
   // never ages a value out: it reports the ages, and the term carries them to the actor.
@@ -1116,31 +704,6 @@ class HardwareRuntime : public rclcpp::Node
   std::atomic<bool>          ball_missing_logged_{false};
   x2::BallJointMatchEvidence     ball_joint_match_;  // inference writes, 1 Hz evidence reads
 
-  // Hardware measured world state (D5 hardware source).  The assembler owns the relative-height
-  // origin and the propagated vertical velocity; the mutex serializes the D5 owner thread and
-  // the preparation thread, because both read the same measured state through the lane.
-  mutable std::mutex                        hardware_state_mutex_;
-  x2::d5::HardwareWorldStateAssembler       hardware_world_state_;
-  bool                                      hardware_state_failed_{false};
-  std::string                               hardware_state_failure_reason_;
-  /// True when the selected D5 bundle takes its measured state from `hardware.root_state`.
-  bool                                      diffusion_hardware_state_{false};
-  /// Standing-handover bookkeeping of the current engagement: one-shot consumption (only an
-  /// ACCEPTED request) plus the bounded-retry counters.  Owner thread only.
-  HardwareStateHandoverGate                 hardware_state_handover_gate_;
-  /// Preparation-cancel retry bookkeeping: the cancel is not a handover, so it never consumes the
-  /// standing one-shot; this gate only bounds its retry rate and counts the attempts.  Owner thread
-  /// only.
-  HardwareStateHandoverGate                 hardware_state_cancel_gate_;
-  /// Throttle of the hardware-state log line, microseconds on the local monotonic clock.
-  long long                                 hardware_state_log_us_{0};
-
-  // Operator menu state (keyboard thread only; HandleKey and HandleMenuKey are serialized).
-  // The VAE member picker (a+4/a+6) and the D5 guidance reference picker (a+8) share this one
-  // buffer and differ only in the commit target and in the byte table that fills it.
-  bool      menu_open_{false};
-  bool      menu_with_recovery_{false};
-  std::string menu_buffer_;
 
   // Keyboard arm modifier ('a' then '3' within the arm window engages the policy).
   bool      arm_pending_{false};

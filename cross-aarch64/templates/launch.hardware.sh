@@ -4,7 +4,7 @@
 set -euo pipefail
 
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONFIG="${X2_LAUNCH_CONFIG:-$BUNDLE_DIR/config/hardware/x2_standing_root_state.yaml}"
+CONFIG="${X2_LAUNCH_CONFIG:-$BUNDLE_DIR/config/hardware/x2_standing.yaml}"
 CONFIG_DIR="$BUNDLE_DIR/config/hardware"
 POLICY_DIR="$BUNDLE_DIR/config/rl_model"
 BIN="$BUNDLE_DIR/install/lib/x2_rl_deploy_controller/x2_rl_deploy_controller"
@@ -13,13 +13,6 @@ MODE=""
 TRACKING_POLICY=""
 CONFIG_EXPLICIT=0
 
-# Root-state estimator (Stage A). It is started as a child of THIS shell, and it exists only
-# when the selected config declares `hardware.root_state`. X2_SKIP_ROOT_STATE_ESTIMATOR=1
-# launches without it; the controller then refuses a root state it cannot validate.
-ROOT_STATE_TOPIC=/x2_root_state/odometry
-ROOT_STATE_ESTIMATOR="$BUNDLE_DIR/bin/estimator/root_state_kf_node.py"
-LOGDIR="$BUNDLE_DIR/logs"
-est_pid=""
 controller_pid=""
 stop_requested=0
 stop_status=0
@@ -40,13 +33,7 @@ command-ready offline preflight, then applies the existing Develop_MC / IN_READY
 
 Environment:
   X2_LAUNCH_CONFIG              config file to run (default
-                                <bundle>/config/hardware/x2_standing_root_state.yaml,
-                                which declares hardware.root_state and hardware.diffusion;
-                                use x2_standing.yaml for the pre-D5 stand).  A config that
-                                declares hardware.root_state also starts the root-state
-                                estimator unless X2_SKIP_ROOT_STATE_ESTIMATOR=1.
-  X2_SKIP_ROOT_STATE_ESTIMATOR  =1 launches without the root-state estimator even when the
-                                config declares hardware.root_state
+                                <bundle>/config/hardware/x2_standing.yaml).
   X2_SKIP_MODE_CHECK            =1 skips the Develop_MC gate (unverified launch, --hardware)
   X2_SKIP_ORIN_BOOST            =1 skips the Orin clock lock (nvpmodel mode 0 + jetson_clocks)
                                 that a launch applies first; both commands need root and neither
@@ -54,10 +41,6 @@ Environment:
   X2_ALLOW_NO_TERMINAL          =1 lets --hardware start without a usable /dev/tty.  The
                                 controller then latches terminal_lost at once and no
                                 keyboard command is accepted.  Unverified launch.
-
---observe-only and --hardware start the root-state estimator as a child when the config
-declares hardware.root_state, wait up to 15 s for its output topic, and stop it on
-interrupt.  --check-config and --list-policies start no estimator.
 
 --hardware needs a usable controlling terminal.  The controller's keyboard is the operator
 stop authority, so it latches terminal_lost when its stdin reaches EOF.  Run --hardware from
@@ -157,66 +140,6 @@ require_develop_mc() {
   echo "launch.sh: robot state Develop_MC, status IN_READY (migrated)"
 }
 
-# --- root-state estimator (Stage A, --observe-only and --hardware only) -----------
-# The check is a text check on the two declared keys, not a YAML parse: the controller's own
-# parser is the authority on the block, and this launcher must not become a second parser.
-config_declares_root_state() {
-  [ -f "$CONFIG" ] || return 1
-  grep -qE '^hardware:' "$CONFIG" && grep -qE '^[[:space:]]+root_state:' "$CONFIG"
-}
-
-# The controller subscribes RELIABLE, so DDS only matches a publisher that offers RELIABLE: a
-# BEST_EFFORT publisher cannot feed a RELIABLE subscriber.  (The reverse is fine, which is why
-# the HAL's best-effort topics are read with best-effort subscriptions.)  `ros2 topic info -v`
-# is the QoS-aware form: the plain topic list says nothing about reliability.
-root_state_publisher_present() {
-  local info
-  info="$(timeout 5 ros2 topic info -v "$ROOT_STATE_TOPIC" 2>/dev/null || true)"
-  [ -n "$info" ] || return 1
-  grep -Eq 'Publisher count: [1-9]' <<<"$info" || return 1
-  grep -q 'Reliability: RELIABLE' <<<"$info"
-}
-
-start_root_state_estimator() {
-  config_declares_root_state || return 0
-  if [ "${X2_SKIP_ROOT_STATE_ESTIMATOR:-0}" = "1" ]; then
-    echo "launch.sh: root-state estimator not started (X2_SKIP_ROOT_STATE_ESTIMATOR=1)"
-    return 0
-  fi
-  if [ ! -f "$ROOT_STATE_ESTIMATOR" ]; then
-    echo "launch.sh: config declares hardware.root_state but $ROOT_STATE_ESTIMATOR is missing." >&2
-    echo "launch.sh: continuing without it; the controller refuses a root state it cannot validate." >&2
-    return 0
-  fi
-  mkdir -p "$LOGDIR"
-  local log="$LOGDIR/estimator-$(date -u +%Y%m%dT%H%M%SZ).log"
-  # The node keeps running while no consumer exists (the controller is still loading models),
-  # and it stops 10 s after a consumer disappears.  The 300 s grace is the node's own default;
-  # it is passed explicitly here so the launcher and the node cannot drift apart.
-  python3 "$ROOT_STATE_ESTIMATOR" --no-subscriber-grace 300 > "$log" 2>&1 &
-  est_pid=$!
-  echo "launch.sh: root-state estimator started: pid $est_pid, log $log"
-  local deadline=$((SECONDS + 15))
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    if ! kill -0 "$est_pid" 2>/dev/null; then
-      local status=0
-      wait "$est_pid" || status=$?
-      est_pid=""
-      echo "launch.sh: ERROR: the root-state estimator exited during startup (status $status): $log" >&2
-      return 0
-    fi
-    if root_state_publisher_present; then
-      echo "launch.sh: root-state estimator publishes $ROOT_STATE_TOPIC"
-      return 0
-    fi
-    sleep 0.2
-  done
-  # Not fatal: the controller's own gate refuses an unusable root state, and an estimator that
-  # is still waiting for its IMU or UWB source may publish later.
-  echo "launch.sh: WARNING: no RELIABLE publisher on $ROOT_STATE_TOPIC after 15 s (log $log)." >&2
-  echo "launch.sh: continuing: the controller refuses a root state it cannot validate." >&2
-}
-
 stop_controller() {
   [ -n "$controller_pid" ] || return 0
   local pid="$controller_pid"
@@ -250,35 +173,10 @@ stop_controller() {
   controller_pid=""
 }
 
-stop_estimator() {
-  [ -n "$est_pid" ] || return 0
-  kill -CONT "$est_pid" 2>/dev/null || true
-  kill -TERM "$est_pid" 2>/dev/null || true
-  for _ in 1 2 3 4 5 6; do
-    kill -0 "$est_pid" 2>/dev/null || break
-    sleep 0.5
-  done
-  if kill -0 "$est_pid" 2>/dev/null; then
-    echo "launch.sh: root-state estimator did not stop within 3 s; sending SIGKILL" >&2
-    cleanup_failed=1
-    kill -KILL "$est_pid" 2>/dev/null || true
-    local deadline=$((SECONDS + 2))
-    while kill -0 "$est_pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.1; done
-  fi
-  if kill -0 "$est_pid" 2>/dev/null; then
-    echo "launch.sh: estimator $est_pid is still alive; termination unconfirmed" >&2
-    cleanup_failed=1
-    return 1
-  fi
-  wait "$est_pid" 2>/dev/null || true
-  est_pid=""
-  return 0
-}
-
 on_signal() {
   # Trapped signals interrupt bash's wait; they do not prove that the child exited.
   # Record the request once. Cleanup waits for terminal-delivered shutdown before
-  # signalling the child again, then confirms termination and reaps both children.
+  # signalling the child again, then confirms termination and reaps the child.
   [ "$stop_requested" -eq 0 ] || return 0
   stop_requested=1
   stop_status="$1"
@@ -289,7 +187,6 @@ on_exit() {
   trap - EXIT
   trap '' INT TERM HUP
   stop_controller || cleanup_failed=1
-  stop_estimator || cleanup_failed=1
   # The child is gone before this backstop changes its terminal. Restore the exact
   # saved settings, not stty sane, and retain the descriptor across terminal hangup.
   if [ "$terminal_fd_open" -eq 1 ]; then
@@ -308,18 +205,18 @@ on_exit() {
 
 # The controller's keyboard is the operator's stop authority, and the controller latches
 # `terminal_lost` on stdin EOF.  Earlier releases `exec`'d the controller, so the terminal was
-# inherited.  The launcher must now stay alive as the parent of the estimator child, and a
-# background command in a NON-interactive shell is given /dev/null as stdin (POSIX).  Without
-# the redirection below the controller latches at once and no keyboard command is ever read.
+# inherited.  The launcher stays alive to report the controller's status, and a background
+# command in a NON-interactive shell is given /dev/null as stdin (POSIX).  Without the
+# redirection below the controller latches at once and no keyboard command is ever read.
 #
 # Do NOT use `set -m` instead: with job control on, the background controller lands in its own
 # process group, and its first terminal read stops it with SIGTTIN.
 CONTROLLER_STDIN=""
 if { : </dev/tty; } 2>/dev/null; then CONTROLLER_STDIN=/dev/tty; fi
 
-# The launcher stays alive as the parent of BOTH children (no exec): it owns the estimator's
-# lifetime and reports the controller's status.  The controller is attached to the controlling
-# terminal explicitly, so its keyboard survives the backgrounding above.
+# The launcher stays alive as the parent of the controller (no exec) and reports its status.
+# The controller is attached to the controlling terminal explicitly, so its keyboard survives
+# the backgrounding above.
 run_controller() {
   [ "$stop_requested" -eq 0 ] || return "$stop_status"
   if [ -n "$CONTROLLER_STDIN" ]; then
@@ -360,10 +257,9 @@ trap on_exit EXIT
 
 # --- Orin clock lock ("boost") ---------------------------------------------------
 # nvpmodel mode 0 (MAXN_SUPER) plus jetson_clocks.  Measured on this robot 2026-10-13: one
-# 20-step plan through the deployed worker fell from 93.5 ms to 50.6 ms, because the GPU then ran
-# at 1170 MHz instead of about 306 MHz during the short, host-gapped plan bursts.  Neither
-# command survives a reboot, so both are re-applied at every launch, before any controller or
-# worker starts (the worker's TensorRT engine build also runs at the locked clock).
+# 20-step policy inference fell from 93.5 ms to 50.6 ms, because the GPU then ran at
+# 1170 MHz instead of about 306 MHz during the short, host-gapped inference bursts.  Neither
+# command survives a reboot, so both are re-applied at every launch, before the controller starts.
 # Best effort by design: a host without the tools, no sudo privilege, or a failed command warns
 # and the launch continues with the clocks unchanged.  X2_SKIP_ORIN_BOOST=1 skips it entirely.
 apply_orin_clocks() {
@@ -416,7 +312,6 @@ case "$MODE" in
   check-config) exec "$BIN" --check-config "$CONFIG" --launch-mode hardware "${selection_args[@]}" ;;
   observe-only)
     apply_orin_clocks
-    start_root_state_estimator
     [ "$stop_requested" -eq 0 ] || exit "$stop_status"
     status=0
     run_controller --observe-only "$CONFIG" "${selection_args[@]}" || status=$?
@@ -444,7 +339,6 @@ NO_TTY
     "$BIN" --check-config "$CONFIG" --require-command-ready "${selection_args[@]}"
     if [ "${X2_SKIP_MODE_CHECK:-0}" != "1" ]; then require_develop_mc || exit 1
     else echo "launch.sh: WARNING: skipping Develop_MC gate (X2_SKIP_MODE_CHECK=1)" >&2; fi
-    start_root_state_estimator
     [ "$stop_requested" -eq 0 ] || exit "$stop_status"
     status=0
     run_controller --hardware "$CONFIG" "${selection_args[@]}" || status=$?
