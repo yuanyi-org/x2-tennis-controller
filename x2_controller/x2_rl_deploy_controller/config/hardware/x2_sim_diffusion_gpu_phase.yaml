@@ -1,0 +1,354 @@
+# CLOSED-LOOP PHASE-SELECTION ARM of the D5 diffusion lane.  Measurement variant, not a default.
+#
+# This file is x2_sim_diffusion_gpu.yaml with ONE key changed:
+#
+#     sim.diffusion.phase_selection: false  ->  true
+#
+# Use it to reproduce the closed-loop result of 2026-10-13.  Run it exactly like the default
+# config, but pass it explicitly (the lane default stays the open-loop x2_sim_diffusion_gpu.yaml):
+#
+#   ./start_controller.sh --config x2_sim_diffusion_gpu_phase.yaml --tracking-policy vgk8-baseline
+#
+# EXPECTED OUTCOME with phase_selection: true, measured in this simulator (vgk8-baseline,
+# zero-fill, guided a+8 on reference vgk006, emulated denoiser delay 0 or 60 ms).  The positive
+# control is the same run with this file replaced by x2_sim_diffusion_gpu.yaml: it held 2/2 and
+# played all 331 reference frames in 315 lane frames, one frame per control tick.
+#   - the executed frame is the frame the measured pose matches PLUS ONE on every active tick
+#     (lead 1, 1545/1545 and 1546/1546 in the earlier runs), so the command always leads;
+#   - the walk searches the WHOLE diffusion window (kPlanRows frames) for the smallest error.  The
+#     earlier first-increase walk stopped at the first local minimum and the lane froze: four
+#     jumps (0->1->12->24->25) and then 25 frames unchanged for 30 s, 1547 control frames, slope
+#     0.0162.  It measured row 0 in 99% of frames, so the command was "stay where you are";
+#   - with the window search the lane PLAYS THE MOTION: two of three runs show slope 1.206 and
+#     1.262 (159 and 156 reference changes, the last change on the final frame), a matched-pose
+#     error of 0.93 and 0.97 (real tracking), executed rows spread from 0 to 11, and both held to
+#     the guidance endpoint.  A forward jump executes a LATER plan row, so the command moves;
+#   - one of three runs still failed: the pose error grew to 7.9, the walk returned to the frame
+#     the pose already occupied, the reference froze after control frame 283 (row 0 in 1439 of
+#     1546 frames) and the run fell (pelvis tilt 95.4 deg).  The first three selections jump
+#     0->29->47->72 frames, a 1.4 s catch-up in 3 ticks; the arm is near its stability boundary,
+#     so bounding the per-tick jump is the next knob.  The sample is too small to compare the two
+#     arms by fall rate.
+# With `debug: true` (below) the same run writes the plot input next to the debug file:
+#   logs/hardware_runs/x2-phase-trace-<pid>-<us>.csv, header `control_frame,reference_frame,measured_frame`
+# All three columns count from the engagement's clock origin, so no offset is needed.  Column 3 is
+# the frame the measured pose matches (-1 when the pose walk did not run, which is every frame of a
+# tick-aligned run).  Column 2 minus column 3 is the lead.  A frame replayed from an earlier
+# control tick or a frame another policy owns leaves a gap in column 1.
+#
+# The three pose_error_* weights below are the only tuning knobs of the closed loop.  The body
+# term is the mean per-body offset in metres, as the tracking reward computes it.
+#
+# The rest of this file is unchanged from the open-loop config.
+#
+# Simulation-only configuration for the D5 diffusion lane (a+7 prepares and hands over).
+#
+# This is a NEW opt-in simulation config.  It does not modify the robot configs or the existing
+# simulation configs, and it is the ONLY way to select the `diffusion_tracking` family: the
+# family is hard-refused without an explicit `sim.diffusion` state-provider block, so no
+# robot/default configuration can load it.
+#
+# What is different from config/hardware/x2_sim_harness.yaml:
+#   - the `sim.diffusion` block below: the controller reads measured world state ONLY from the
+#     coherent snapshot the vendor-simulator shim publishes (`X2_DIFFUSION_SNAPSHOT` must name
+#     the same path).  There is no estimator and no fallback state source;
+#   - the standing velocity policy remains the initial RL owner (a+3) and the D5 reference
+#     bootstrap starts from the JOINT_DEFAULT hold, exactly like the VAE lane.
+#
+# Usage (simulation container, one controller process).  This is the lane default: the bundle
+# descriptor declares the diffusion_tracking family, so start_controller.sh picks this config, the
+# launch mode, so no mode flag is needed and no path: this file is selected by NAME:
+#   ./start_controller.sh --config x2_sim_diffusion_gpu_phase.yaml --tracking-policy <d5-bundle-name>
+# `debug:` and `sim.diffusion.denoise_delay_ms:` below are run parameters of this file: the file
+# turns the debug writers on and states the emulated denoiser latency, so no environment variable
+# is needed (X2_DEBUG and X2_D5_DENOISE_DELAY_MS still work for a file that omits the keys).
+# The snapshot path comes from sim.diffusion.snapshot below (an explicit X2_DIFFUSION_SNAPSHOT
+# value still wins), and the policy store defaults to config/rl_model:
+#   ./start_controller.sh --config x2_sim_diffusion_gpu_phase.yaml \
+#       --tracking-policy <d5-bundle-name> --policy-dir <policy store>
+# then: '2' (JOINT_DEFAULT) -> 'a' '7'.  The lane seeds the history, runs the discarded warmup and
+# reports READY; the manager transfers ownership with the first accepted action, so 'a' '8' is not
+# a second gate.  '0'/'1' stop, 'a' '3' returns to the standing policy.
+#
+# HOW TO READ THE COMMENTS: every key carries its accepted values, taken from the parser in
+# src/hardware_config.cc, plus the effect of each value.  A key left out of the file takes the
+# default named in its comment.  A wrong option is refused at --check-config, before any run.
+
+# Debug writers for this run: the same switch as X2_DEBUG=1, set by the file instead of the
+# shell, so a comparison needs no environment variable.  It writes the bounded frame-timing
+# file and the D5 counter line to logs/hardware_runs/, plus x2-phase-trace-<pid>-<us>.csv if
+# the D5 lane owns frames (control_frame, reference_frame, measured_frame).
+# Possible values: true | false.  Omitted: the caller's X2_DEBUG decides.  See the hardware
+# config for the full list of writers; false does not silence the planner's own plan dump.
+debug: true
+
+# Possible values: simulation | hardware.  Omitted: the caller must pass --simulation/--hardware.
+#   simulation -> this file's state comes from sim.diffusion.snapshot; no HAL command is sent.
+#   hardware   -> refused here, because a hardware launch may not read a simulator snapshot.
+launch_mode: simulation   # the mode this configuration is for; a launch may omit the flag
+                      # and take the mode from here (see start_controller.sh)
+
+robot:
+  # Possible values: any string.  Recorded in the evidence manifest as provenance; not compared.
+  firmware: "simulator-x2_rl_deploy_mujoco"
+  aimdk_version: "aimdk v0.0.0-g14fe2e8"
+
+profile:
+  # Possible values: any path to a measured native profile.  Unused here because both sources
+  # below are policy-derived, but the path must still resolve.
+  # Unused (all sources below are non-native-profile), but resolution stays explicit.
+  path: "x2_native_profile.yaml"
+
+policy:
+  # Possible values in this block: velocity (the only adapter the `policy` block accepts).
+  adapter: velocity
+  # Possible values: any path to an ONNX file, resolved against this file's directory.
+  # Initial RL owner (a+3). The D5 lane never borrows these gains: its own action contract
+  # carries the joint order, nominal pose, action scales and PD gains.
+  path: "../rl_model/x2_velocity_standing.onnx"
+  # Possible values: obs (a graph input name with the adapter's expected shape).
+  expect_input: obs
+  # Possible values: actions (a graph output name).
+  expect_output: actions
+  # Possible values: (0, 1].  Scales the exported kp/kd of this policy.
+  gain_multiplier: 1.0
+
+command:
+  # Possible values: 500.  Fixed by the design; another value is accepted with a warning.
+  publish_hz: 500
+  # Possible values: 50.  Fixed by the design the same way.
+  inference_hz: 50
+  # Possible values: true | false.  true is required here because damping.source is constants
+  # and joint_default.gain_source is policy_metadata_scaled, both of which are unmeasured.
+  acknowledge_unmeasured_profiles: true
+
+damping:
+  # Possible values: constants | native_profile.  constants applies the two scalars to every
+  # joint (unmeasured, hence the acknowledgement above); native_profile would read profile.path.
+  source: constants
+  # Possible values: any finite value >= 0.  Used only with source: constants.
+  stiffness: 0.0
+  # Possible values: any finite value >= 0.  Used only with source: constants.
+  damping: 5.0
+  # Possible values: any string.  Recorded in the evidence manifest; not interpreted.
+  provenance: "simulator D5 rehearsal: uniform constants"
+
+joint_default:
+  # Possible values: any value >= 3.0 (seconds); lower values are refused.
+  min_duration_s: 3.0
+  # Possible values: policy_metadata_scaled | native_profile.  policy_metadata_scaled multiplies
+  # the policy's exported gains by policy.gain_multiplier (unmeasured); native_profile reads the
+  # measured vendor gains from profile.path.
+  gain_source: policy_metadata_scaled
+  # Possible values: policy_metadata | native_joint_default.  policy_metadata targets the pose the
+  # policy exports; native_joint_default targets the vendor's measured stand pose.
+  pose_source: policy_metadata
+
+limits:
+  # Possible values: robot_model (the only accepted value in this release).
+  source: robot_model
+
+safety:
+  # Possible values: any integer > 0 (milliseconds).  Silence on leg, waist or the pelvis IMU
+  # beyond this stops the robot.
+  # Checked balance-critical groups (leg, waist, pelvis IMU) stop the robot after this silence.
+  sensor_timeout_ms: 100
+  # Possible values: any integer > 0 (milliseconds).  Age at which a non-critical group is
+  # reported but never latched.
+  # Upper-body tolerance: groups in non_critical_sensor_groups are reported at this age and never
+  # latch, because an upper-body gap must not drop the robot.
+  non_critical_sensor_timeout_ms: 500
+  # Possible values: any integer > 0 (milliseconds).  Action age that latches out of the RL modes.
+  action_timeout_ms: 100
+  # Possible values: any integer > 0 (milliseconds).  Longest scheduler gap treated as normal.
+  loop_gap_latch_ms: 100
+  # Possible values: any integer > 0 (milliseconds).  Joystick silence that releases control.
+  joy_timeout_ms: 1000
+  # Possible values: any integer (milliseconds).  Window for the second 'a'+'3' press.
+  arm_window_ms: 2000
+  # Possible values: a subset of [arm, head, leg, waist, torso_imu, chest_imu], without the
+  # balance-critical leg, waist and torso_imu.
+  non_critical_sensor_groups: [arm, chest_imu]
+  # Possible values: a subset of the same six names, again without the balance-critical three.
+  unmonitored_sensor_groups: [head]
+  # Possible values: any value in (0, 180] (degrees).
+  tilt_limit_deg: 60
+  # Possible values: any integer >= 0 (milliseconds).  0 latches on the first frame over the limit.
+  tilt_sustain_ms: 500
+
+sim:
+  # Possible values: true | false.  true releases the harness's one-way ctrl file so the shim
+  # hands the simulator to this controller; false leaves the harness in charge.
+  release_harness: true
+  # Possible values: any path.  The bandhook shim's one-way channel; not checked for existence
+  # because the shim creates it.
+  ctrl_file: "/tmp/x2_hook_ctrl"
+  # Possible values: any value >= 0 (seconds).  0 disables the post-release hold.
+  settle_s: 1.0
+  # D5 measured-state provider.  Required for the diffusion_tracking family.
+  diffusion:
+    # Possible values: cpu | cuda | tensorrt, or a mapping
+    # {name: <one of those>, device_id: <int >= 0>, trt_tf32_enable: <bool>,
+    #  trt_fp16_enable: <bool>}.  Unknown names are refused; for tensorrt, TF32 must stay
+    # enabled and FP16 disabled.
+    # The D5 denoiser provider is selected here, outside the bundle descriptor.  The CPU
+    # value keeps the x86 simulation path byte-compatible; the Orin release selects tensorrt.
+    #   cuda   runs the denoiser on a local NVIDIA device.  The device has no shipped binary for
+    #          its architecture on this host, so the driver compiles the graph's PTX once and
+    #          caches the result; the planner worker pays that at controller startup, before any
+    #          policy is engaged, so it never lands inside the D5 warmup bound.  The startup bound
+    #          below must be large enough for a first-ever compile on the machine.
+    execution_provider:
+      name: cuda
+      device_id: 0
+    # Possible values: any integer > 0 (milliseconds).  How long the lane waits for the spawned
+    # planner worker to report READY before the launch fails.
+    # Startup bound for the spawned planner worker to report READY.  A cold accelerator compile
+    # takes tens of seconds; 180 s covers the first run on a machine that has no cached kernel.
+    planner_ready_timeout_ms: 180000
+    # Possible values: zero_fill | noise_k1000 | init_noise_k1000 | plan_chain |
+    # encode_reference | reference_pairs.
+    #   zero_fill        the eight absent history rows hold the exact raw-zero token; the lane
+    #                    seeds them at once, never builds a reference command and never needs
+    #                    command ownership before its first planned action.
+    #   noise_k1000      same absent start, training-noise fill instead of the zero token.
+    #   init_noise_k1000 same absent start, but an unfilled row carries the highest diffusion
+    #                    level rather than the zero token.
+    #   plan_chain       rows 0..7 of every request after the first come from the previous
+    #                    accepted plan; the first request still carries zero_fill.
+    #   encode_reference the eight rows are encoded from the reference motion, so the lane drives
+    #                    the reference VAE and needs command ownership before its first action.
+    #   reference_pairs  eight pairs must be committed through the command path; the lane then
+    #                    needs command ownership before its first planned action.
+    # The remaining rows, the clean mask, the warmup and every guard are identical in all modes.
+    # History start for the first diffusion window.
+    history_init: zero_fill
+    # Possible values: true | false.
+    #   false   the executed row is `control_tick - source_tick`: one row per tick, and the
+    #           guidance reference advances with the wall clock.  This is the lane default, and
+    #           it is the arm that held in the 2026-10-13 simulator comparison.
+    #   true    the executed row follows the measured pose and the reference timeline follows
+    #           that row.  MEASURED 2026-10-13: this does NOT fix the latency problem.  It keeps
+    #           the robot upright but freezes the lane (phase advance 0.02 rows per tick,
+    #           matched-pose error about 3.0), because a row derived from the phase then commands
+    #           "stay where you are" and the reference stops leading the robot.  An earlier form
+    #           that matched the pose against the plan's OWN predicted rows locked on row 0 - that
+    #           row is the current measurement itself - stretched the reference 2.6x-5x and fell
+    #           3 times out of 3; it is no longer in the binary.  See the finding comment in
+    #           src/diffusion_runtime.cc and config/hardware/x2_standing_root_state_phase.yaml.
+    # Closed-loop phase selection.  The default is the legacy open-loop tick mapping.
+    phase_selection: true
+    # Possible values: any integer in [1, 32] as used here (the loader accepts [0, 32] and
+    # refuses values above the plan horizon).  The executed frame leads the matched frame by
+    # this many frames; 1 is the historical behaviour, 10 the 2026-10-13 catch-up tuning.
+    # Shape of that closed loop: the executed frame leads the frame the measurement matched by
+    # this many frames, and the pose walk starts this many frames before the phase reached.
+    # 1/1 is the historical behaviour (lead one, walk back one); 10/10 is the 2026-10-13 tuning
+    # arm, which asks the robot for a pose ten frames further ahead and lets a stalled walk step
+    # ten frames back.  Both are clamped to the 32-row plan horizon and validated by the loader.
+    phase_lead_rows: 0
+    # Possible values: any integer in [0, 32].  How far back from the matched row a stalled walk
+    # may start; see phase_lead_rows above.
+    phase_search_back_rows: 0
+    # Possible values: any integer in [0, 5000] (milliseconds).  Omit the key to leave the
+    # worker's X2_D5_DENOISE_DELAY_MS in charge; 0 is the real path.
+    # Emulated denoiser latency per plan, in milliseconds: 0 is the real path, 60 reproduces
+    # the measured Orin plan age.  The file passes it to the worker, so no X2_D5_DENOISE_DELAY_MS
+    # is needed.  Omit the key to leave the worker's environment in charge.
+    denoise_delay_ms: 0
+    # Possible values: any value >= 0.  Weight of the mean per-body offset (metres) in the pose
+    # cost; 10.0 makes it dominate, as the tracking reward does.
+    # Weights of that distance: mean body offset in metres, root displacement in metres, root
+    # orientation difference in radians.  The body term carries the largest weight, as the
+    # tracking reward does.
+    pose_error_body_weight: 10.0
+    # Possible values: any value >= 0.  Weight of the root displacement (metres).
+    pose_error_root_weight: 1.0
+    # Possible values: any value >= 0.  Weight of the root-orientation difference (radians).
+    pose_error_orientation_weight: 1.0
+    # Possible values: any path.  REQUIRED in this block: the diffusion_tracking family is refused
+    # without an explicit snapshot.  An X2_DIFFUSION_SNAPSHOT value in the environment wins.
+    # The bandhook shim's coherent read-only packet (X2_DIFFUSION_SNAPSHOT must name it).
+    snapshot: "/tmp/x2_d5_snapshot.bin"
+    # Possible values: any 64-bit unsigned integer.  When present, a snapshot with a different
+    # model identity is refused at startup instead of silently accepted.
+    # Optional explicit identity guards.  Uncomment once the simulator's model identity is
+    # known; a mismatch is then a hard startup refusal instead of a silent accept.
+    # expected_model_identity: 0
+    # Possible values: any 64-bit unsigned integer.  Same guard for the trial generation.
+    # expected_trial_generation: 1
+    # Possible values: any non-empty string.  Stamped into every bootstrap pair receipt; selects
+    # nothing.  Empty is refused.
+    # A stable engagement segment identity; it is recorded in every bootstrap pair receipt.
+    segment_id: "d5_sim"
+    # Possible values: exactly 20 body names, in the contract order.  Any other count or an
+    # unresolved name is refused; declaring it turns a reordered packet into a startup failure.
+    # The frozen 20-body contract order the snapshot must carry.  Declared explicitly so a
+    # reordered or unresolved packet is refused instead of being silently accepted.
+    expected_bodies:
+      - "pelvis"
+      - "left_hip_roll_link"
+      - "left_knee_link"
+      - "left_ankle_roll_link"
+      - "right_hip_roll_link"
+      - "right_knee_link"
+      - "right_ankle_roll_link"
+      - "torso_link"
+      - "left_shoulder_roll_link"
+      - "left_elbow_link"
+      - "left_wrist_yaw_link"
+      - "left_wrist_pitch_link"
+      - "left_wrist_roll_link"
+      - "right_shoulder_roll_link"
+      - "right_elbow_link"
+      - "right_wrist_yaw_link"
+      - "right_wrist_pitch_link"
+      - "right_wrist_roll_link"
+      - "head_yaw_link"
+      - "head_pitch_link"
+    history_start_frame: 10
+    decode_extra_lead_rows: 20
+    # Posture rescue limit for the guided handover.  The lane hands the command path to the
+    # standing policy at the clip's end, and ALSO immediately when the measured pelvis tilt is
+    # ABOVE this value, anywhere in the clip: a robot past the limit is not recovered by holding
+    # the final reference row, so the standing policy is the only controller that can still act.
+    # One `guidance_posture_handover` event records the tilt and the limit.
+    #   Possible values: any value in [0, 180].  180 (the code default) disables the rescue, so the
+    #   handover fires only at the endpoint.
+    #   Measured 2026-10-22: one endpoint arrived at 90.0 deg of tilt, already on the ground, where
+    #   the earlier "defer while tilted" rule kept the hold until the 60 deg tilt latch ended the
+    #   run.  The trigger is therefore a switch, not a block.
+    endpoint_handover_tilt_deg: 130
+    # Other keys this block accepts, all optional, with their possible values:
+    #   worker_executable: <path>            planner worker binary; default is the packaged one.
+    #   request_channel: <string>            request channel name; default is the design name.
+    #   history_start_frame: <int >= 0>      reference frame the history fill starts from.
+    #   history_state_source: measured | reference
+    #                                        pose used for the filled history rows.
+    #   current_state_source: measured | reference
+    #                                        pose used for the measured row (row 8).
+    #   phase_lock_break_ticks: <int >= 0>   ticks with no progress before the phase lock breaks.
+    #   decode_extra_lead_rows: <int >= 0>   extra rows added to the decoded row.
+    #   clamp_ratio: <[0, 1)>                blend of the measured row with the plan row.
+    #   plan_frame_origin: frozen | per_plan where row 0 of a plan's frame numbering sits.
+    #   cycle_trace_records: <int >= 1>      how many cycles the D5 window trace keeps
+    #                                        (default 512 = 10.2 s at 50 Hz, 28.5 MB).
+# Root-velocity guidance ('a'+'9').  The mode is reference-free: it steers the plan toward a
+# fixed world-frame planar velocity and needs no a+8 reference clip.  `strength` is a
+# reconstruction-guidance step size, NOT an mjlab D4a (input-VJP) strength, so a D4a value does
+# not transfer.  Strength 0 keeps both samplers bit-identical to the unguided path; the ladder
+# raises it only after the plan-level velocity is read.
+diffusion:
+  velocity_guidance:
+    enabled: true          # admit a+9
+    speed_mps: 2.0         # magnitude used by every direction key (w/s/a/d)
+    strength: 1.0          # 0 keeps both samplers bit-identical to today
+    gradient_clip_norm: 1.0
+    first_row: 9           # never below kCurrentRow + 1
+    last_row: 40
+
+evidence:
+  # Possible values: any directory path.  Resolved against this file's directory.
+  dir: "logs/hardware_runs"
+  # Possible values: any value > 0 (seconds).  Length of the in-memory sample ring.
+  ring_buffer_s: 5.0

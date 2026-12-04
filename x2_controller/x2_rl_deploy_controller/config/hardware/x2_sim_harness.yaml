@@ -1,0 +1,164 @@
+# Hardware-runtime configuration for the SIMULATOR (sim2sim harness rehearsal).
+#
+# This is the same schema, the same binary, and the same operator procedure as the robot
+# release (config/hardware/x2_standing.yaml) — that is the point (sim2sim unification):
+# a clean harness run in the simulator is evidence about the deployed controller itself.
+#
+# Differences from the robot config are exactly the environment differences:
+#   - no measured native profile exists for the simulator: damping uses constants and
+#     joint_default uses policy-metadata-scaled gains (both acknowledged below);
+#   - the `sim:` block arms the one-shot harness release and the post-release settle hold;
+#   - safety thresholds are relaxed for container timing jitter.
+#
+# Provenance rules still apply: every unmeasured block is acknowledged explicitly, and the
+# evidence manifest records sim_release_harness/sim_settle_s/sim_ctrl_file so a rehearsal
+# run is recognizable after the fact.
+
+launch_mode: simulation   # the mode this configuration is for; a launch may omit the flag
+                      # and take the mode from here (see start_controller.sh)
+
+robot:
+  # The AimDK simulator's firmware/aimdk identity (the container's x2_rl_deploy_mujoco).
+  firmware: "simulator-x2_rl_deploy_mujoco"
+  aimdk_version: "aimdk v0.0.0-g14fe2e8"
+
+profile:
+  # Unused (all sources below are non-native-profile), but resolution stays explicit.
+  path: "x2_native_profile.yaml"
+
+policy:
+  adapter: velocity
+  # Tennis-end recovery fine-tune (endpoint window last_n_frames=25), replacing
+  # x2_velocity_standing.onnx. Source: mjlab run 2026-09-26_02-40-45_x2-tennis-recovery-n25,
+  # model_29998.pt (checkpoint sha256 5b6b2aef902deaac...), ONNX sha256 caf17c38f23ad180...
+  # Contract is identical to the standing policy (obs [1,102], actions [1,31], same joint
+  # order, default pose, action scales, observation terms and PD gains). Harness-verified
+  # 2026-09-26 (trial 20260926T051727Z): tracked baseline-tennis-001, handover at frame 339
+  # and held station afterwards. Held-out eval: logs/tennis_recovery_eval/REPORT.md in mjlab.
+  path: "../rl_model/x2_velocity_recovery-n25.onnx"
+  expect_input: obs            # [1, 102]
+  expect_output: actions       # [1, 31]
+  # The exported policy kp/kd, undiminished: the 0.7 commissioning derate is retired (the tracking
+  # model diverged on the robot at 0.7). This key is also the effective gain of the legacy local
+  # tracking lane - see ResolveLegacyPolicySpecs in policy_catalog.cc. Only the SDK vendor policy
+  # scales from its own block.
+  gain_multiplier: 1.0
+
+# Motion-tracking policy ('a' then '4'). Same DR model as the robot release; see
+# x2_standing.yaml for the full provenance chain (standing-verified parameters, tracking
+# run 2026-09-14_22-28-30 trained with matched kp/kd x [0.7, 1.3] randomization).
+tracking_policy:
+  adapter: tracking
+  path: "../rl_model/x2_qianghuo_dr.onnx"
+  expect_input: obs            # [1, 164]
+  expect_output: actions       # [1, 31]
+  gain_multiplier: 1.0         # informational: the a+4 lane takes policy.gain_multiplier (1.0)
+  motion:
+    start_frame: 0
+    frames_per_tick: 1
+
+# SDK baseline motion policy ('a' then '5'). It remains simulation-only: the ONNX has no
+# embedded metadata, so this block reads the user-supplied vendor v1.1 motion_control.yaml
+# as the exact 29-joint / 151-observation contract. Do not copy it into a robot release config.
+vendor_tracking_policy:
+  adapter: vendor_tracking
+  path: "/work/x2_references/aimdk-extra-x2_rl_deploy-v1.1/aimdk-extra/x2_rl_deploy/x2_rl_deploy_controller/config/rl_model/kuailechongbai.onnx"
+  vendor_config: "/work/x2_references/aimdk-extra-x2_rl_deploy-v1.1/aimdk-extra/x2_rl_deploy/x2_rl_deploy_controller/config/motion_control.yaml"
+  expect_input: obs
+  expect_output: actions
+  gain_multiplier: 1.0
+  motion:
+    start_frame: 1
+    frames_per_tick: 1
+
+# Motion-policy -> standing handover ('a'+6). Deliberately NOT inside the `sim:` block: the
+# identical block is read by simulator and robot configs, so the handover has one code path and
+# no environment-specific branch. The endpoint is the selected bundle's KNOWN clip length, so
+# nothing is probed and the same values hold in both environments.
+#
+# 'a'+'6' arms the handover for one engagement; `enabled: true` arms every VAE engagement
+# automatically. The standing policy above runs in shadow during the engagement and takes over
+# at `last_frame - round(early_s * fps)`; `blend_s` blends physical targets and gains from the
+# measured pose. The legacy PPO lane's own `sim.recovery` block is unaffected.
+recovery:
+  enabled: false        # 'a'+'6' still arms it per engagement
+  early_s: 0.16         # 8 frames at 50 Hz, matching the PPO rehearsal's early window
+  blend_s: 0.10         # short physical target/gain blend into standing (0 = direct switch)
+
+# Root-velocity guidance ('a'+'9').  The block is optional: without it a+9 is refused.
+# The mode is reference-free, so it needs no a+8 reference list and no reference clip.  It is
+# admitted only when a D5 bundle is selected with --tracking-policy; this file's standing-only
+# launch selects none, so the block is inert there.  `strength` is a reconstruction-guidance
+# step size, NOT an mjlab D4a (input-VJP) strength: a D4a value does not transfer.  Strength 0
+# keeps both samplers bit-identical to the unguided path.
+diffusion:
+  velocity_guidance:
+    enabled: true          # admit a+9
+    speed_mps: 0.5         # magnitude used by every direction key (w/s/a/d)
+    strength: 0.0          # 0 keeps both samplers bit-identical to today
+    gradient_clip_norm: 1.0
+    first_row: 9           # never below kCurrentRow + 1
+    last_row: 40
+
+command:
+  publish_hz: 500
+  inference_hz: 50
+  # The simulator has no measured native capture: damping constants and policy-scaled
+  # joint-default gains are deliberate for rehearsal (they are also what the robot's own
+  # fallback would be, acknowledged the same way).
+  acknowledge_unmeasured_profiles: true
+
+damping:
+  # The vendor simulator's HAL accepts MIT-mode commands; the constant profile is
+  # stiffness 0 with a uniform Kd, the same fallback the robot config documents.
+  source: constants
+  stiffness: 0.0
+  damping: 5.0
+  provenance: "simulator rehearsal: uniform constants (no native capture exists for the simulator)"
+
+joint_default:
+  min_duration_s: 3.0
+  # Policy-metadata gains x 0.7 for the JD pose hold, and the policy's own default pose:
+  # the rehearsal walks the same JD the robot walks (pose_source policy_metadata), so the
+  # harness start pose matches what the deployed procedure produces.
+  gain_source: policy_metadata_scaled
+  pose_source: policy_metadata
+
+limits:
+  source: robot_model
+
+safety:
+  # Checked balance-critical groups (leg, waist, pelvis IMU) stop the robot after this silence.
+  sensor_timeout_ms: 100
+  # Upper-body tolerance: groups in non_critical_sensor_groups are reported at this age and never
+  # latch, because an upper-body gap must not drop the robot.
+  non_critical_sensor_timeout_ms: 500
+  action_timeout_ms: 100
+  loop_gap_latch_ms: 100
+  joy_timeout_ms: 1000
+  arm_window_ms: 2000
+  non_critical_sensor_groups: [arm, chest_imu]
+  unmonitored_sensor_groups: [head]
+  tilt_limit_deg: 60            # pelvis fall watchdog: body-z vs world-z angle
+  tilt_sustain_ms: 500          # must persist this long in RL modes to latch
+
+sim:
+  # One-shot harness release (bandhook shim, /tmp/x2_hook_ctrl) on the first accepted RL
+  # inference, after the tracking reference is probed and yaw-aligned. settle_s holds the
+  # motion reference on its start frame while the released robot drops out of the bands.
+  release_harness: true
+  ctrl_file: "/tmp/x2_hook_ctrl"
+  settle_s: 1.0
+
+  # Optional automatic handover from tennis tracking to zero-velocity standing recovery.
+  # The end_frame is AUTO-DETECTED at launch by probing the ONNX model — no per-model
+  # config needed. Press 'a'+'6' after JOINT_DEFAULT to engage tracking WITH recovery.
+  # Optional overrides (only when you want to hand over early or with a blend):
+  #   recovery:
+  #     enabled: true       # auto-arm on every tracking engagement
+  #     early_frame: 330    # hand over earlier than the detected endpoint
+  #     blend_s: 0.1        # short physical target/gain blend
+
+evidence:
+  dir: "logs/hardware_runs"
+  ring_buffer_s: 5.0

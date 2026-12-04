@@ -1,0 +1,34 @@
+# colcon build/install artifacts
+build/
+install/
+log/
+logs/
+
+# aarch64 cross-build products (source inputs stay tracked)
+.cross-aarch64/
+dist-aarch64/
+cross-aarch64/.cache/
+
+# local orchestration state
+.pi/
+orchestration/
+
+# models are artifacts; only the two committed baseline models are source
+x2_controller/x2_rl_deploy_controller/config/rl_model/*
+!x2_controller/x2_rl_deploy_controller/config/rl_model/x2_qianghuo_dr.onnx
+!x2_controller/x2_rl_deploy_controller/config/rl_model/x2_velocity_standing.onnx
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# editor / OS cruft
+*.swp
+.DS_Store
+.vscode/
+
+# MuJoCo writes this at the working directory on a parse failure
+MUJOCO_LOG.TXT
+
+# runtime logs
+*.log

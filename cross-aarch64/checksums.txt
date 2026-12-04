@@ -1,0 +1,4 @@
+# Pinned download checksums for the aarch64 cross build.
+# Format: <sha256>  <filename>
+7c63c73560ed76b1fac6cff8204ffe34fe180e70d6582b5332ec094810241e5c  onnxruntime-linux-aarch64-1.23.2.tgz
+# Base image (arm64 variant) digest: sha256:1cc7bb38a74c0e126716646e47c0b3c5c139547d386d5ff7a64cf3ea316ca523 (ubuntu:22.04)

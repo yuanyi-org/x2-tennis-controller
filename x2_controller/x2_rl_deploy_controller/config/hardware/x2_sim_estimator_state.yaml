@@ -1,0 +1,71 @@
+debug: true
+launch_mode: simulation
+robot:
+  firmware: simulator-x2_rl_deploy_mujoco
+  aimdk_version: aimdk v0.0.0-g14fe2e8
+profile:
+  path: x2_native_profile.yaml
+policy:
+  adapter: velocity
+  path: ../rl_model/x2_velocity_standing.onnx
+  expect_input: obs
+  expect_output: actions
+  gain_multiplier: 1.0
+command:
+  publish_hz: 500
+  inference_hz: 50
+  acknowledge_unmeasured_profiles: true
+damping:
+  source: constants
+  stiffness: 0.0
+  damping: 5.0
+  provenance: 'simulator D5 rehearsal: uniform constants'
+joint_default:
+  min_duration_s: 3.0
+  gain_source: policy_metadata_scaled
+  pose_source: policy_metadata
+limits:
+  source: robot_model
+safety:
+  sensor_timeout_ms: 100
+  non_critical_sensor_timeout_ms: 500
+  action_timeout_ms: 100
+  loop_gap_latch_ms: 100
+  joy_timeout_ms: 1000
+  arm_window_ms: 2000
+  non_critical_sensor_groups:
+  - arm
+  - chest_imu
+  unmonitored_sensor_groups:
+  - head
+  tilt_limit_deg: 60
+  tilt_sustain_ms: 500
+sim:
+  release_harness: true
+  ctrl_file: /tmp/x2_hook_ctrl
+  settle_s: 1.0
+  measured_state: estimator
+evidence:
+  dir: logs/hardware_runs
+  ring_buffer_s: 5.0
+hardware:
+  root_state:
+    topic: /x2_root_state/odometry
+    diagnostics_topic: /x2_root_state/diagnostics
+    max_age_ms: 100
+    diagnostics_timeout_ms: 3000
+    require_ready: true
+  diffusion:
+    planner_ready_timeout_ms: 180000
+    history_init: zero_fill
+    phase_selection: true
+    phase_lead_rows: 1
+    phase_search_back_rows: 1
+    denoise_delay_ms: 0
+    pose_error_body_weight: 10.0
+    pose_error_root_weight: 1.0
+    pose_error_orientation_weight: 1.0
+    segment_id: d5_sim
+    execution_provider:
+      name: cuda
+      device_id: 0

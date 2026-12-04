@@ -1,0 +1,307 @@
+# PHYSICAL-ROBOT variant of `x2_tennis_mocap_hardware.yaml` with BOTH head joints locked.
+#
+# ONE setting is added: `joint_lock` on `head_yaw_joint` and `head_pitch_joint`.  The policy reads
+# the locked angle instead of the sensor (velocity reads zero) and each joint is commanded in
+# damping only - stiffness 0, damping from the active lane - so a lying position cannot drive the
+# head into its stop.  Nothing else changes, so a diff against `x2_tennis_mocap_hardware.yaml` is
+# the whole deviation.
+#
+# Both angles are the export's `default_joint_pos` for those joints (0.276, 0.062), which is the
+# carry pose the joints are held at.  The observation feature is `q - default_joint_pos`, so the
+# policy reads exactly 0 - the value it trained on.  For scale: `.147` reported 3.14159 on head yaw
+# (error_code 1027, a dead encoder; the joint's range is +-0.366 rad), which normalises to +135 sigma
+# against the export's own normaliser, and `.162` reported 0.386 on head pitch, a joint parked past
+# its stop.
+#
+# The head is not needed for this task: the ball comes from motion capture, and the closed-loop
+# observation uses no camera.  Locking removes both head features from play rather than letting a
+# sensor fault corrupt them.
+#
+# Remove this block to fly the baseline.  The plain `x2_tennis_mocap_hardware[_spaced].yaml` files
+# are that baseline and stay lock-free for comparison.
+
+# The tennis ball estimate read from OPTITRACK MOTION CAPTURE instead of the head stereo.
+#
+# This file is `x2_tennis_hardware.yaml` with `source: stereo` switched to `source: mocap` and the
+# mocap block enabled; everything else is identical, so a diff against that file is the whole
+# change.  The shipped default stays `stereo` on purpose: a robot run states its source.
+#
+# A mocap sample is already in the PELVIS frame, so it never touches the camera mount or the
+# head/waist kinematics - it reaches the observation unchanged.  That is the point of this source:
+# it is independent of the 25-33 mm camera-mount ambiguity and of the 0.6 m lever that dominates
+# the stereo error.
+# Hardware runtime configuration for the TENNIS policy family ('a' then 't').
+#
+# Hardware variant of x2_tennis.yaml.  That file is the SIMULATOR rehearsal config (launch_mode
+# simulation, the simulator's firmware identity, the bandhook harness release, and constant
+# unmeasured damping); this one is for the robot and takes the measured native profiles.  Keep the
+# two in step except for the blocks marked "hardware only" / "simulator only" below.
+#
+# Modelled on config/hardware/x2_standing.yaml.  Every block whose provenance is unchanged keeps the
+# value that file gives it; read it for the measurement chain behind them.
+#
+# THE EXPORT IS NOT IN THE TREE YET.  `policy.path` below names
+# ../rl_model/x2_velocity_tennis.onnx, which must be installed before a launch: the loader refuses
+# a missing file, so a launch without it fails before the node starts and nothing is commanded.
+#
+# The export's ONNX metadata decides the layout; two tennis layouts are accepted, both with the
+# ball term LAST and nothing else after it:
+#
+#   base_ang_vel, projected_gravity, joint_pos, joint_vel, actions, command, ball_pos
+#     the single ball centre in the plate frame (3 values) -> 105 wide for the 31-joint X2;
+#
+#   base_ang_vel, projected_gravity, joint_pos, joint_vel, actions, command, ball_hist_pelvis
+#     three ball samples in the pelvis frame, each with its age (12 values) -> 112 wide, because
+#     that export also names 29 action joints (`action_joint_names` without head_yaw_joint and
+#     head_pitch_joint), so its `actions` term is 29 wide over the same 31 joints.
+#
+# A ball term anywhere but last, an extra term, or a different seventh term is refused at load and
+# again by the family's adoption contract; every width comes from the names, never from a flag
+# here.  The actor normalizer is baked into the model, so every observation term scale must be 1.0.
+#
+# The `hardware.ball_observation` block below is what makes the family engageable: the tennis
+# family refuses to engage until the perception process has delivered at least one valid estimate.
+# After that the newest estimate is reused INDEFINITELY - there is deliberately no age or timeout
+# key, because perception runs at about 19 Hz against the 50 Hz policy and training models that
+# hold.  A stale estimate costs a missed ball; it is not a safety input.
+
+launch_mode: hardware   # the mode this configuration is for; a launch may omit the flag
+                      # and take the mode from here (see start_controller.sh)
+
+robot:
+  # hardware only.  The robot does not expose a vendor release-branch string: ~/aimdk/version
+  # reports the aimdk build below and nothing else, so this field records that instead of
+  # repeating the release name the 2026-09-15 capture happened to be made on
+  # (release-lx2501_3_t3d5-soc1-v1.1.4, still the value in x2_standing.yaml).
+  firmware: "unknown (robot exposes no release string; ~/aimdk/version: aimdk v0.0.0-g14fe2e8)"
+  aimdk_version: "aimdk v0.0.0-g14fe2e8"
+
+profile:
+  # Unused (all sources below are non-native-profile), but resolution stays explicit.
+  path: "x2_native_profile.yaml"
+
+policy:
+  adapter: velocity
+  # NOT INSTALLED YET: see the header.  The loader refuses a missing file.
+  path: "../rl_model/x2_velocity_tennis.onnx"
+  expect_input: obs            # [1, 112] - six standing terms then ball_hist_pelvis ([1, 105] with ball_pos)
+  expect_output: actions       # [1, 29] with the 112-wide layout, [1, 31] with the 105-wide one
+  # The tennis family takes the velocity gain source (ActiveGainMultiplier), so this one value is
+  # the commissioning multiplier for 'a'+3 and 'a'+t alike.  1.0 = the policies' training base
+  # kp/kd, inside the trained 0.7-1.3 randomization of both policies.
+  gain_multiplier: 1.0
+
+# The optional 'a' then '3' standing lane.  Without this block 'a'+3 loads `policy`, which in a
+# tennis configuration is the tennis export itself; with it, 'a'+3 loads an ordinary standing
+# export and 'a'+t switches to the tennis one.  Both exports carry the same carry pose as
+# `default_joint_pos`, so the handover needs no re-posing by the operator.
+standing_policy:
+  adapter: velocity
+  path: "../rl_model/x2_velocity_standing_carry_vel.onnx"
+  expect_input: obs            # [1, 102] - the six standing terms, no ball term
+  expect_output: actions       # [1, 31] - every joint commanded, so nothing is left to the hold
+  gain_multiplier: 1.0
+
+# Motion-tracking policy ('a' then '4'), unchanged from x2_sim_harness.yaml.  The tennis family
+# shares no state with it: a+t refuses every mid-RL request and is engaged from JOINT_DEFAULT_HOLD.
+tracking_policy:
+  adapter: tracking
+  path: "../rl_model/x2_qianghuo_dr.onnx"
+  expect_input: obs            # [1, 164]
+  expect_output: actions       # [1, 31]
+  gain_multiplier: 1.0         # informational: the a+4 lane takes policy.gain_multiplier (1.0)
+  motion:
+    start_frame: 0
+    frames_per_tick: 1
+
+recovery:
+  enabled: false        # 'a'+6 still arms it per engagement
+  early_s: 0.16
+  blend_s: 0.10
+
+# The tennis ball estimate: the controller side of the perception seam.  Declaring the block is
+# what creates the subscription; the tennis family's engagement gate is the only consumer of the
+# estimate's readiness, and the observation term `ball_pos` is filled only for an export that
+# declares it.  `require_ready` is recorded in the evidence manifest; the gate itself is always on
+# for the tennis family.
+hardware:
+  ball_observation:
+    # `stereo` is the default and the shipped choice: the camera estimate on the topic below,
+    # exactly as before this key existed.  `mocap` would subscribe the motion-capture relay
+    # instead.  A run uses one source; a sample declares the frame it is in and the evidence
+    # records which source produced it.
+    source: mocap
+    # No block-level `topic`: the mocap block carries its own, and a block-level
+    # topic under `source: mocap` is refused at load.
+    require_ready: true
+    # The capture-time ball conversion (measured-joint ring) is always on.  `log_joint_history`
+    # only adds a once-per-second `joint_history` evidence event, and is off here: the robot
+    # release ships it disabled so the evidence volume stays as it was.
+    log_joint_history: false
+    #
+    # MOTION CAPTURE INSTEAD OF THE CAMERA.  Uncomment this whole block AND set `source: mocap`
+    # above; either one without the other is refused at load, so a half-wired file cannot run.
+    # The rotation and the translation are measured for one robot at one marker mounting
+    # (docs/reports/REPORT-mocap-frame-calibration.md, session ~/mocap_log/calib_flange,
+    # 2026-11-09): rpy in degrees, composed R = Rz*Ry*Rx, and the body origin in the pelvis
+    # frame.  Neither has a code default and neither may be omitted.
+    #
+    # `capture_offset_s` is the measured DIFFERENCE of path delays, not an absolute latency: run
+    # 20261109T100134Z put the capture about 20 ms after the encoder stream, so a sample is
+    # treated as 20 ms older than its receipt.  A better measurement replaces this number in the
+    # file; it is deliberately not a code constant.
+    #
+    mocap:
+      # The relay topic: std_msgs/String carrying the Motive frame as JSON.
+      topic: /optitrack/frames
+      # The two rigid bodies the adapter reads.  `robot_body` is bolted to the pelvis, which is
+      # why one rotation and one translation are the whole conversion.  Equal names are refused:
+      # they would make every sample exactly the translation.
+      robot_body: robot-234
+      ball_body: Tennis_10MK
+      # Measured DIFFERENCE of path delays (run 20261109T100134Z): the capture reaches the robot
+      # about 20 ms after the encoder stream, so a sample is treated as 20 ms older than receipt.
+      # A better measurement replaces this number here; it is not a code constant.
+      capture_offset_s: 0.020
+      # Frame calibration: floor-plane fit of 2026-11-10, session floor6d_20261110T222948, on the
+      # `robot-234` body as it was RE-CREATED in Motive that evening.  It replaces every earlier
+      # calibration: the previous body was deleted, so its transform (session ...T115206) is invalid
+      # and this one differs from it by 19.04 deg, of which PITCH -18.70 deg.  That pitch change is
+      # the body recreation, not a better fit, and it must be recorded in any report that quotes the
+      # older number.  Both keys are REQUIRED: no code default can know this robot's mounting.
+      # Method: 6-parameter fit, rotation from 5 sole-normal/body-orientation pairs (Wahba), and the
+      # world floor offset d_W MEASURED (+10.08 mm, sd 0.23) and held fixed.  Rotation never depends
+      # on the floor.  An independent 10-hold fit with d_W free (session of this repo, run before
+      # this one) agrees to 0.895 deg equivalent angle.
+      # STATUS: held-out postures rejected the earlier gate (0.31-0.34 deg normal against a 0.25 deg
+      # gate) while the held-out OFFSETS were -0.47 mm and -0.001 mm against a 5 mm gate; the normal
+      # gate sat below the 0.41-0.53 deg sole-disagreement noise floor, so the offset result is the
+      # meaningful one.  t_z follows the measured floor height at 1.067 mm per mm and the floor is not
+      # a perfect plane, so t_z carries about +-1-3 mm.  Rotation repeatability between setups is
+      # 0.34 deg, about 5 mm at a 1 m lever.
+      # Order is [roll, pitch, yaw] in degrees, composed as R = Rz*Ry*Rx.  The peer delivered
+      # [yaw, pitch, roll]; it was reordered here deliberately, not pasted.
+      rotation_body_to_pelvis_rpy_deg: [-9.135, -13.834, 101.079]
+      translation_body_origin_in_pelvis_m: [0.023961, 0.002799, 0.024221]
+
+# Locked joints: the policy reads these angles and each joint is commanded in damping only.
+joint_lock:
+  head_yaw_joint: 0.276
+  head_pitch_joint: 0.062
+
+command:
+  publish_hz: 500
+  inference_hz: 50
+  # Not needed: both blocks below resolve to the measured native profile, exactly as
+  # x2_standing.yaml does.  Set true only if one is switched back to an unmeasured source.
+  acknowledge_unmeasured_profiles: false
+
+damping:
+  # hardware only.  The measured native DAMPING_DEFAULT command (stiffness 0, per-joint Kd), the
+  # same source x2_standing.yaml uses.  The simulator config must keep `constants` because the
+  # vendor simulator ships no native capture.
+  source: native_profile
+  # Used only when source is 'constants'.
+  stiffness: 0.0
+  damping: 5.0
+  provenance: "measured: native DAMPING_DEFAULT, capture 20260915T141139Z_native_joint_stand (bag SHA-256 in x2_native_profile.yaml)"
+
+joint_default:
+  min_duration_s: 3.0
+  # hardware only.  The measured native JOINT_DEFAULT kp/kd: these are the vendor's own gains for a
+  # position-controlled stand, which is exactly what this mode is, and they are what the robot's
+  # native controller would use to hold a commanded pose.  The simulator rehearsal used
+  # policy_metadata_scaled because it has no native capture; that difference is deliberate and is
+  # why x2_tennis.yaml keeps its own value.  The RL path is unaffected either way: it always uses
+  # policy metadata x policy.gain_multiplier.
+  gain_source: native_profile
+  # The hold target comes from this file, not from the ONNX metadata.  Tuning the carry pose
+  # (for example levelling the string bed against the PD sag) is then a config edit plus a
+  # restart, with no re-export and no change to the policy's action-0 anchor.
+  pose_source: config
+  # Radians, one entry per declared joint.  Every joint in the export's joint_names must appear
+  # here: the controller refuses to start otherwise, so the hold pose can never be half-tuned.
+  # This is also the position of every joint the policy does not command: on the 29-action export
+  # the two head joints are held here, with their own exported kp/kd.
+  pose:
+    left_hip_pitch_joint: -0.15
+    left_hip_roll_joint: 0.0
+    left_hip_yaw_joint: 0.0
+    left_knee_joint: 0.3
+    left_ankle_pitch_joint: -0.15
+    left_ankle_roll_joint: 0.0
+    right_hip_pitch_joint: -0.15
+    right_hip_roll_joint: 0.0
+    right_hip_yaw_joint: 0.0
+    right_knee_joint: 0.3
+    right_ankle_pitch_joint: -0.15
+    right_ankle_roll_joint: 0.0
+    waist_yaw_joint: 0.0
+    waist_pitch_joint: 0.0
+    waist_roll_joint: 0.0
+    left_shoulder_pitch_joint: 0.0
+    left_shoulder_roll_joint: 0.0
+    left_shoulder_yaw_joint: 0.0
+    left_elbow_joint: -0.35
+    left_wrist_yaw_joint: 0.0
+    left_wrist_pitch_joint: 0.0
+    left_wrist_roll_joint: 0.0
+    right_shoulder_pitch_joint: -1.0181433860990814
+    right_shoulder_roll_joint: -0.38188969469963957
+    right_shoulder_yaw_joint: -0.46367365027320445
+    right_elbow_joint: -1.0509471627810472
+    right_wrist_yaw_joint: 1.3 # 1.5071232960137622
+    right_wrist_pitch_joint: -0.1323629921327199
+    right_wrist_roll_joint: 0.3 # 0.646498393112228
+    head_yaw_joint: 0.27599528646882693
+    head_pitch_joint: 0.061799387799999994
+
+limits:
+  source: robot_model
+
+safety:
+  sensor_timeout_ms: 100
+  non_critical_sensor_timeout_ms: 500
+  action_timeout_ms: 100
+  loop_gap_latch_ms: 100
+  joy_timeout_ms: 1000
+  arm_window_ms: 2000          # 'a' then 't' window for the tennis policy
+  non_critical_sensor_groups: [arm, chest_imu]
+  unmonitored_sensor_groups: [head]
+  # The plate tilts with the right arm, so the tilt watchdog reads the pelvis exactly as it does
+  # for the standing policy.  Unchanged from x2_sim_harness.yaml.
+  tilt_limit_deg: 60            # pelvis fall watchdog: body-z vs world-z angle
+  tilt_sustain_ms: 500          # must persist this long in RL modes to latch
+
+# Tennis-only target slew limit, applied to the COMMANDED position of every joint the tennis
+# export drives except the right arm (shoulder, elbow, wrist) that swings the racket.
+# It bounds the rate of the target, not the measured joint speed: the PD still pulls toward the
+# target, so a large target error is still possible and the saturation counter remains the
+# evidence for it.  Only this lane consumes the key; every other lane stays unclamped, because
+# commit 6ce2200 removed slew limiting after a validated policy legitimately reached 24 rad/s.
+#
+# DISABLED 2026-11-11 by operator decision.  The limit was added for the earlier policies that
+# swung the robot wildly; it removed about 78 % of the commanded motion on the legs and the waist
+# (22 % kept on left ankle pitch) while the exempt right arm passed through unchanged.
+# CAUTION: the policy's own targets in run 2026-11-11T091736Z still exceed the mechanical limits
+# (left ankle pitch +3.84 rad against +0.45, waist pitch -2.35 against -0.31).  The rate limit is
+# no longer what bounds that; nothing in this pipeline clips a target to a joint limit.
+# `1000000.0` means off -- the loader rejects 0.0, and the replay tool requires the key to exist.
+  tennis_joint_rate_limit:
+    max_rad_s: 1000000.0
+    exempt_joints:
+      - right_shoulder_pitch_joint
+      - right_shoulder_roll_joint
+      - right_shoulder_yaw_joint
+      - right_elbow_joint
+      - right_wrist_yaw_joint
+      - right_wrist_pitch_joint
+      - right_wrist_roll_joint
+
+# No `sim:` block here, deliberately.  In x2_tennis.yaml it releases the bandhook harness and
+# writes /tmp/x2_hook_ctrl on the first accepted RL inference; on the robot there is no harness
+# hook, and the controller would try to command one.
+
+evidence:
+  dir: "logs/hardware_runs"
+  ring_buffer_s: 5.0
