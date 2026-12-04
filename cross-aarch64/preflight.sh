@@ -51,9 +51,13 @@ fi
 ok "arm64 container executes under QEMU"
 
 echo "=== source inputs ==="
-[ -d "$AIMDK_MSGS_DIR" ] || die "vendor aimdk_msgs missing: $AIMDK_MSGS_DIR"
-[ -d "$AIMDK_MSGS_DIR/prebuilt_aarch64" ] || die "prebuilt_aarch64 missing in $AIMDK_MSGS_DIR"
-ok "vendor aimdk_msgs: $AIMDK_MSGS_DIR"
+[ -d "$AIMDK_MSGS_DIR" ] || die "aimdk_msgs missing: $AIMDK_MSGS_DIR"
+[ -d "$AIMDK_MSGS_DIR/interface/robot" ] || die "aimdk_msgs has no interface/robot: $AIMDK_MSGS_DIR"
+if [ -d "$AIMDK_MSGS_DIR/prebuilt_aarch64" ]; then
+  ok "aimdk_msgs (vendor snapshot with prebuilt): $AIMDK_MSGS_DIR"
+else
+  ok "aimdk_msgs (source only): $AIMDK_MSGS_DIR"
+fi
 
 [ -d "$CONTROLLER_SRC_DIR" ] || die "controller source missing: $CONTROLLER_SRC_DIR"
 ok "controller source: $CONTROLLER_SRC_DIR"

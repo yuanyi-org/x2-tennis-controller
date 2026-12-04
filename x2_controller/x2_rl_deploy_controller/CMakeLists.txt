@@ -14,6 +14,12 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 # find dependencies
+# The vendored module locates ONNX Runtime from onnxruntime_DIR,
+# ONNXRUNTIME_ROOT, or a known install prefix. It provides
+# onnxruntime::onnxruntime, so the release archive does not need a hand-written
+# CMake package config in the environment.
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(aimdk_msgs REQUIRED)
@@ -22,7 +28,7 @@ find_package(nav_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(Eigen3 REQUIRED)
-find_package(onnxruntime REQUIRED)
+find_package(ONNXRUNTIME REQUIRED)
 # uncomment the following section in order to fill in
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)
@@ -419,10 +425,12 @@ if(BUILD_TESTING)
 
   # G1b runner proof: four concrete runners, injected scripted engines, full-model composition,
   # asynchronous preparation and the 500 Hz JOINT_DEFAULT hold participant.
+  # The canonical stream is a repository fixture; it was a git-ignored worklog file
+  # before this repository was split out.
   x2_add_test(x2_runner_tests
     SOURCES tests/runner_tests.cc ${X2_HOST_LOGIC_SOURCES}
     LIBS yaml-cpp Eigen3::Eigen pthread
-    ARGS ${CMAKE_CURRENT_SOURCE_DIR}/../../orchestration/g1a-baseline/canonical-command-stream.csv)
+    ARGS ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/canonical-command-stream.csv)
 
   # G3b D5 runner proof.  The backend is deterministic and ROS-free; the existing D5 integration
   # suite covers the real closure, worker and numerics separately.  This target proves the runner

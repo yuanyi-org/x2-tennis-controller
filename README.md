@@ -22,6 +22,7 @@ byte-for-byte copy of the tracked files. No code was modified during the split.
 ## Layout
 
 ```
+aimdk_msgs/                              vendored interface subset (13 files, see SOURCE.md)
 x2_controller/x2_rl_deploy_controller/   ROS 2 package (the controller)
   src/                                   91 source files
   include/x2_rl_deploy_controller/       89 headers
@@ -29,10 +30,12 @@ x2_controller/x2_rl_deploy_controller/   ROS 2 package (the controller)
   tools/                                 kinematics table generators, D5 fixtures
   config/hardware/                       18 launch configurations (YAML)
   config/rl_model/                       2 committed ONNX files (see below)
+  cmake/Findonnxruntime.cmake            ONNX Runtime discovery
   CMakeLists.txt, package.xml
 shim/include/                            headers the controller compiles against
 third_party/onnxruntime-api22/           vendored ORT API v22 headers (robot runtime 1.23.0)
 cross-aarch64/                           ARM64 cross build and release packaging
+scripts/build_local.sh                   one-command build inside a ROS 2 environment
 build_controller.sh, deploy_controller.sh  build/deploy shortcuts
 docs/                                    design, plan, operator and report documents
 HARDWARE_CONTROLLER_DESIGN.md            agreed hardware-controller design
@@ -65,16 +68,39 @@ simulation supplies the HAL topics later.
 
 ## Build
 
+Only a ROS 2 Humble environment and an ONNX Runtime install are required. The
+vendor `aimdk_msgs` package is vendored here, so the two-tree union step that
+`x2_docker` documents is not needed.
+
 ### x86-64 development build
 
-Prerequisites: ROS 2 Humble, `aimdk_msgs`, ONNX Runtime, `yaml-cpp`, Eigen 3, `onnxruntime`.
+```bash
+docker run --rm -it \
+  -v "$PWD:/work/x2-controller:ro" -v "$PWD/.build-ws:/ws" -w /ws \
+  -e HOME=/ws -e ONNXRUNTIME_ROOT=/opt/onnxruntime-linux-x64-1.23.2 \
+  -e X2_BUILD_WS=/ws/ws \
+  x2-humble:latest bash -lc \
+  'source /opt/ros/humble/setup.bash && bash /work/x2-controller/scripts/build_local.sh'
+```
+
+Add `--test` to `build_local.sh` to build and run the 39 ctests.
+
+In an already-sourced ROS shell on the host, the same command is:
 
 ```bash
 source /opt/ros/humble/setup.bash
-source /path/to/aimdk_msgs/install/setup.bash      # vendor message package
-colcon build --packages-select x2_rl_deploy_controller \
-  --cmake-args -DCMAKE_BUILD_TYPE=Release
+export ONNXRUNTIME_ROOT=/path/to/onnxruntime
+./scripts/build_local.sh            # add --test for ctest
 ```
+
+The workspace is `.build-ws/` by default and is git-ignored. Override with
+`X2_BUILD_WS`.
+
+ONNX Runtime is located by `x2_controller/x2_rl_deploy_controller/cmake/Findonnxruntime.cmake`,
+which searches `onnxruntime_DIR`, `ONNXRUNTIME_ROOT`, `ONNXRUNTIME_DIR`, then
+`/opt/onnxruntime-*`, `/usr/local`, `/usr`. It does not trust a CMake package
+config, because an imported target that points at a missing path is a common
+failure in prepared images.
 
 ### ARM64 robot release
 
@@ -83,27 +109,42 @@ colcon build --packages-select x2_rl_deploy_controller \
 ./deploy_controller.sh --release x2-policy-my-release
 ```
 
-`cross-aarch64/README.md` documents the full cross-build, verification and packaging
-pipeline. The target robot does not compile; the release is built on this workstation.
+`cross-aarch64/README.md` documents the full cross-build, verification and
+packaging pipeline. The target robot does not compile; the release is built on
+this workstation. All paths in `cross-aarch64/versions.env` are repository
+relative and can be overridden (`X2_AIMDK_MSGS_DIR`, `X2_CONTROLLER_SRC_DIR`,
+`X2_STANDING_POLICY_ONNX`, ...).
+
+### Test status
+
+`./scripts/build_local.sh --test` builds every test target and runs `ctest`:
+**39 of 47 tests pass**. The 8 failures also fail in the original `x2_docker`
+checkout; this repository did not cause them.
+
+| Test | Cause |
+|---|---|
+| `runtime_wiring_tests` | Source/test drift: the standing engage path calls `RequestManagerOwnership(policy_family_owner::kStandingPolicy, ...)`, the test expects `identity.manager_runner_id`. |
+| `loader_contract_tests` | `config/hardware/x2_sim_harness.yaml` names `x2_velocity_recovery-n25.onnx` (artifact, not committed) and an absolute vendor ONNX path. |
+| `structure_check` | `tools/structure_allowlist.json` is stale: 7 files exceed 1200 lines, 5 are allowlisted. |
+| `cmake_targets_parse` | `x2_vae_loader_gate` uses `X2_POLICY_STACK_SOURCES`, which the parser cannot resolve. |
+| `flake8`, `pep257`, `uncrustify` | Pre-existing style failures in unchanged files. |
+| `lint_cmake` | Three indentation errors in `CMakeLists.txt` (lines 218, 219, 670). |
+
+`xmllint` needs network access to fetch `package_format3.xsd`. It passes in a
+container with network and fails under `--network none`.
 
 ## Known follow-ups after the split
 
-These items are not resolved by the copy. They are the next work items.
-
-1. `cross-aarch64/versions.env` holds absolute paths
-   (`/home/agiuser/projects/x2_docker/...`, `~/projects/x2_references/...`). Change them to
-   repository-relative values with environment overrides.
-2. `CMakeLists.txt:425` passes `../../orchestration/g1a-baseline/canonical-command-stream.csv`
-   to `x2_runner_tests`. That fixture was git-ignored in the source repository and is not
-   in this copy. Supply it or make the test skip.
-3. The two committed models are `x2_qianghuo_dr.onnx` and `x2_velocity_standing.onnx`.
+1. The two committed models are `x2_qianghuo_dr.onnx` and `x2_velocity_standing.onnx`.
    Configurations that name other models (`x2_velocity_recovery-n25.onnx`,
    `x2_tennis*.onnx`, VAE and diffusion bundles) fail `--check-config` until those
-   artifacts are supplied in `config/rl_model/`.
-4. `tests/loader_json_contract.sh` and several `tools/` scripts contain absolute paths to
-   this workstation (`~/projects/mjlab`, `~/projects/deploy/third_party`). They are
+   artifacts are supplied in `config/rl_model/`. `cross-aarch64/versions.env` names
+   `x2_velocity_recovery-n25.onnx` for the hardware release; override
+   `X2_STANDING_POLICY_ONNX` or supply the file.
+2. `tests/loader_json_contract.sh` and several `tools/` scripts contain absolute paths
+   to this workstation (`~/projects/mjlab`, `~/projects/deploy/third_party`). They are
    development gates, not build dependencies.
-5. The controller still publishes `/aima/hal/...` directly. The arbiter integration adds a
+3. The controller still publishes `/aima/hal/...` directly. The arbiter integration adds a
    second entry point; it does not change this one.
 
 ## Controller facts

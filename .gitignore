@@ -3,6 +3,7 @@ build/
 install/
 log/
 logs/
+.build-ws/
 
 # aarch64 cross-build products (source inputs stay tracked)
 .cross-aarch64/
