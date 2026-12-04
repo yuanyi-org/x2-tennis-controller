@@ -115,6 +115,11 @@ this workstation. All paths in `cross-aarch64/versions.env` are repository
 relative and can be overridden (`X2_AIMDK_MSGS_DIR`, `X2_CONTROLLER_SRC_DIR`,
 `X2_STANDING_POLICY_ONNX`, ...).
 
+### Continuing this work
+
+`docs/HANDOVER-2026-12-04.md` states what remains — the arbiter service entry — and the
+verified way to run each policy in the MuJoCo simulator.
+
 ### Test status
 
 `./scripts/build_local.sh --test` builds every test target and runs `ctest`:

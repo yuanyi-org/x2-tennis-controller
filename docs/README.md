@@ -9,12 +9,13 @@ wins and this index is wrong.
 
 | You want | Read |
 |---|---|
+| to continue the controller work: what remains and how to run a simulation | [`HANDOVER-2026-12-04.md`](HANDOVER-2026-12-04.md) |
 | the fixed meaning of a controller tick | [`glossary.md`](glossary.md) |
 | to run the simulator and the controller | [`../README.md`](../README.md) (quick start, workflow, bundle families) |
-| the D5 lane end to end | [`plan/PLAN-diffusion-d5-controller.md`](plan/PLAN-diffusion-d5-controller.md) |
+| the D5 lane end to end (removed; history) | [`plan/PLAN-diffusion-d5-controller.md`](plan/PLAN-diffusion-d5-controller.md) |
 | the frozen D5 dimensions and interfaces | [`plan/D5_SIM_INTERFACES.md`](plan/D5_SIM_INTERFACES.md) |
-| the flow (Euler x0) lane | [`plan/PLAN-d5-flow-matching-sampler.md`](plan/PLAN-d5-flow-matching-sampler.md), [`plan/PLAN-flow-dedicated-runner.md`](plan/PLAN-flow-dedicated-runner.md) |
-| the guided `a+8` engagement | [`plan/PLAN-diffusion-keyframe-guidance.md`](plan/PLAN-diffusion-keyframe-guidance.md), [`plan/flow-guidance-references.md`](plan/flow-guidance-references.md) |
+| the flow (Euler x0) lane (removed; history) | [`plan/PLAN-d5-flow-matching-sampler.md`](plan/PLAN-d5-flow-matching-sampler.md), [`plan/PLAN-flow-dedicated-runner.md`](plan/PLAN-flow-dedicated-runner.md) |
+| the guided `a+8` engagement (removed; history) | [`plan/PLAN-diffusion-keyframe-guidance.md`](plan/PLAN-diffusion-keyframe-guidance.md), [`plan/flow-guidance-references.md`](plan/flow-guidance-references.md) |
 | to run the controller with the motion-capture ball source, to read the per-second ball evidence, or to see why there is no estimate | [`operator/RUN-MOCAP-BALL-SOURCE.md`](operator/RUN-MOCAP-BALL-SOURCE.md) |
 | to run a tennis simulation at all, or to change what the simulated ball measurement looks like (rate, latency, stalls, noise) | [`../README.md`](../README.md) step 1, and [`../tools/tennis_shadow/README.md`](../tools/tennis_shadow/README.md) — parameters live in [`../tools/tennis_shadow/publisher.json`](../tools/tennis_shadow/publisher.json) |
 | to A/B the tennis simulation's three ball-history slots (latest-three against a fixed 60/120 ms spaced selection), with the exact baseline and spaced launch commands | [`operator/RUN-TENNIS-MOCAP-HISTORY-AB.md`](operator/RUN-TENNIS-MOCAP-HISTORY-AB.md) |
@@ -47,6 +48,7 @@ wins and this index is wrong.
 | `plan/` | Designs, implementation plans and frozen interface notes | a dated plan with an explicit `Status:` line; some are contracts (`D5_SIM_*`) |
 | `reports/` | Investigation findings | a dated report with reproduced evidence and stated limits |
 | `glossary.md` (a file, not a folder) | The one word every document here relies on: tick | a fixed definition, changed only with the operator |
+| `HANDOVER-2026-12-04.md` (a file, not a folder) | State, remaining work and the verified simulation runbook | a dated handover, replaced by the next one |
 
 Evidence that is tied to one run does not live here. It lives under `orchestration/` (dated
 acceptance and handoff records) and `logs/diagnostics/` (per-investigation artifacts).
